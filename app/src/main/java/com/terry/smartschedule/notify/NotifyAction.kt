@@ -62,4 +62,17 @@ object NotifyAction {
 
     /** 新时间的上下午是按旧时间推的，确认时要提醒用户核对 */
     const val EXTRA_REVISE_MERIDIEM = "revise_meridiem"
+
+    /**
+     * 点了「日程可能被取消」通知：把主界面叫起来，弹确认框问用户要不要标为已取消。
+     *
+     * 通知监听识别到取消后**不再直接改库**，一律走这条确认链路。
+     */
+    const val ACTION_CANCEL_CONFIRM = "com.terry.smartschedule.CANCEL_CONFIRM"
+
+    /** 可能被取消的日程 id */
+    const val EXTRA_CANCEL_EVENT_ID = "cancel_event_id"
+
+    /** 取消通知原文，确认框里给用户核对 */
+    const val EXTRA_CANCEL_TEXT = "cancel_text"
 }

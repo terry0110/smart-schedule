@@ -4,7 +4,7 @@
 > 不需要再问原作者任何问题。
 >
 > 项目路径：`D:\WorkBuddy\outputs\smart-schedule-android`
-> 当前版本：**v2.1（versionCode 65）** · 包名 `com.terry.smartschedule` · 361 个单测 · DB v10
+> 当前版本：**v2.1（versionCode 65）** · 包名 `com.terry.smartschedule` · 411 个单测 · DB v10
 > 最后更新：2026-11-21
 
 ---
@@ -23,7 +23,7 @@
    ↓ NotificationListenerService（需用户手动授予"通知使用权"）
 NotificationCaptureService.handleNotification()
    ↓ 六道过滤器（白名单 → 长度 → 常驻/折叠 → 文件/资费/营销 → 时间线索 → 闲聊）
-   ↓ 改期/取消判定（Revise）：认出来就改/标已有日程，不再往下走
+   ↓ 改期/取消判定（Revise）：改期/换地点直接改；取消弹通知等用户确认，都不再往下走
    ↓ 分段（标题 / 每条消息 / bigText）→ 逐段解析
 DateTimeParser（纯 Kotlin 正则 + 推断，给出置信度）—— **纯本地，应用无 INTERNET 权限**
    ↓ 三档落地：直接建 / 进待确认 / 只记日志不建
@@ -80,7 +80,7 @@ export MSYS_NO_PATHCONV=1                             # adb pull/push 路径不�
 ```bash
 cd "D:/WorkBuddy/outputs/smart-schedule-android"
 
-./gradlew testDebugUnitTest        # 单测（361 条），改完必跑
+./gradlew testDebugUnitTest        # 单测（411 条），改完必跑
 ./gradlew lintDebug                # 静态检查，标准是 0 error
 ./gradlew assembleDebug            # 只编译
 
@@ -193,7 +193,7 @@ app/src/main/java/com/terry/smartschedule/
 ├── parse/
 │   ├── DateTimeParser.kt      1111 行    ★ 中文日程文本解析器，纯 Kotlin，全套正则
 │   ├── SegmentParser.kt        128 行    多段文本里挑一条能用的解析结果（带钟点优先于全天）
-│   ├── CategoryRules.kt         73 行    本地关键词分类器（纯函数，CategoryRulesTest 守着）
+│   ├── CategoryRules.kt        129 行    本地关键词分类器（纯函数，CategoryRulesTest 守着）
 │   ├── ParseService.kt          28 行    纯本地解析调度 + 阈值常量（曾经的云端兜底已删）
 │   ├── Revise.kt               517 行    ★ 认「改期/取消/换地点/时间有变」+ 挑改哪一条（ReviseTest 守着）
 │   └── Prefs.kt                170 行    全部设置项（SharedPreferences）
@@ -286,7 +286,8 @@ msg_seen(sig PRIMARY KEY, app, at)     -- 通知内容指纹台账（消息去�
 ```
 
 `revoked`：后来的通知说「这条取消了」。**只标记不删除** —— 群里那句“取消”可能是另一件事，
-删错了用户找不回来。`ReminderPlan` 遇到它会直接 Skip，不再排提醒；
+删错了用户找不回来。2026-12-18 起只在用户点开取消确认通知并点「标为已取消」后才写入；
+`ReminderPlan` 遇到它会直接 Skip，不再排提醒；
 用户在编辑面板里保存一次就会自动清掉（他改过 = 他还认这条）。
 
 `archived`（v9）：已归档。主列表 `active()` 不含它，归档页 `archived()` 才查；
@@ -428,7 +429,7 @@ title 原文（差一个句号/空格/表情就漏）。**任何写 events 的�
 |---|---|---|
 | `Move` | 有改期动词 + 能抽出新时间 | 找目标 → 改时间（可同时改地点）→ **清旧提醒、撤旧闹钟** → 按新时间重排 |
 | `Relocate` | 动词后是地址、没有时间词 | 找目标 → `Repo.relocate` 改地点（已弹出的提醒原地刷新）；时间没动，不重排闹钟 |
-| `Cancel` | 有取消动词（`不取消` 不算） | 目标 `revoked=1` + 停提醒，**不删** |
+| `Cancel` | 有取消动词（`不取消` 不算） | 找目标 → 弹「有一条日程可能被取消」通知，**不直接改库**；用户点开确认框点「标为已取消」才写 `revoked=1` + 停提醒，**不删** |
 | `Unclear` | 看着像改期但抽不出时间/地点 | 原文有「原定…」时发通知请用户确认；没有就只记日志 |
 
 **地点怎么认**（v1.39）：动词表加了 `换到/移到/搬到/调到`，但**没有裸「在」**——
@@ -436,9 +437,15 @@ title 原文（差一个句号/空格/表情就漏）。**任何写 events 的�
 这类形态词、且**不含任何时间词**，才算地点。「号」刻意不在形态词里：`改到3号`
 是改日期不是换门牌。形态判断在 `locationAfter()`，纯函数，`ReviseTest` 逐条钉着。
 
-匹配策略（`Revise.pick`，纯函数）：旧时间 ±30 分钟内取候选；只有一条就用它，
-多条要用通知原文里的字筛到唯一一条，筛不干净就返回 null。**宁可漏改，不可乱改** ——
-改错一条用户很难发现（时间被悄悄挪走），漏改至少看得见。
+匹配策略（2026-12-17 复查后）：
+- **有旧时间锚点**（`原定…` 或动词前小句里能解出时间）：候选窗口 ±30 分钟；只给日期
+  的取消句按整天。`Revise.pick` 用标题里的字筛到唯一一条，**单候选也要求至少一个字重合**，
+  筛不干净返回 null。
+- **无旧时间锚点**（`时间有变`、未写原定/无日期小句的取消）：窗口是未来两天。
+  `Move`/`Relocate` 走 `Revise.pickByContent`：标题+地点+原文按**二元组**重合，
+  至少 8 个二元组且明显领先第二名才自动改；`Cancel` 同样走二元组、门槛降为 1
+  （`会议取消了` 能对上「部门会议」，但 `我取消了` 不会因一个「取」字命中「取快递」）。
+- **宁可漏改，不可乱改** —— 改错一条用户很难发现（时间被悄悄挪走），漏改至少看得见。
 
 「下午四点的会提前至3点」里那个 3 点没有上下午，旧时间在下午就推成 15:00，
 并在日志里写明「上下午是按原时间推的」。
@@ -466,8 +473,16 @@ title 原文（差一个句号/空格/表情就漏）。**任何写 events 的�
 
 **没有旧时间锚点时（v1.55）**：普通 `Move` / `Relocate` 也不能因为"两天内只有一条"
 就直接认领（`Revise.pick` 的旧口径），同样走 `pickByContent` 正文重合门槛；
-认不准就发确认，不静默挪走无关日程。`Cancel` 保留原口径 —— 它没有人工确认兜底，
-漏取消比标错更糟，而标错可以点进编辑保存恢复。
+认不准就发确认，不静默挪走无关日程。`Cancel` 无锚点时同样必须过正文二元组门槛
+（2026-12-17 复查修正）—— 以前单字重合就能取消，误伤过无关日程。
+
+**取消一律弹通知确认（2026-12-18）**：识别到 `Cancel` 且匹配到目标日程后，服务不再直接
+`Repo.revoke`，改为 `Notifications.postCancelAsk()` 弹固定 id 的
+「有一条日程可能被取消」通知（`CANCEL_ASK_ID` 900_003，`ACTION_CANCEL_CONFIRM`，
+extras 带日程 id 与原文）。用户点开后 `MainActivity.handleCancelIntent()` 弹确认框
+（标题 + 时间地点 + 通知原文），点「标为已取消」才走 `Repo.revoke` + 撤提醒，
+点「保留日程」或直接关掉则数据不动。匹配不到目标时不弹通知，只记
+「像取消，但没找到对应的日程，没动数据」。通知权限缺失时也记日志说明未发出。
 
 **不落库**：参数放在 PendingIntent extras 里，进程被杀不丢；应用内卡片只是展示层，
 重启后为空（通知还在，点通知照样能处理）。通知 id 固定
@@ -939,7 +954,7 @@ updateEventStyleDesc(vb)    // 刷新下面那行说明（和设置页共用 rem
 
 ### 10.1 现状
 
-`app/src/test/` 下 31 个文件、约 3550 行、**361 条 JUnit4 测试**，全部跑在 JVM 上（无 Robolectric、
+`app/src/test/` 下 34 个文件、约 5030 行、**411 条 JUnit4 测试**，全部跑在 JVM 上（无 Robolectric、
 无 Instrumented 测试）。`./gradlew testDebugUnitTest` 是唯一的质量门。
 
 | 测试类 | 守什么 |
@@ -951,6 +966,7 @@ updateEventStyleDesc(vb)    // 刷新下面那行说明（和设置页共用 rem
 | `AdversarialInputTest` / `RobustnessTest` | 刁钻/畸形输入不崩 |
 | `DayOnlyDateTest` | 只有"几号"的日期推断 |
 | `TitleNotUsedTest` / `SenderIdTitleTest` | 会话名/发送人不许变标题 |
+| `TitleExtractionTest` | 标题抽取回归（2026-12-18）：HTML 实体/`<br>` 换行解码、栏目标签不当标题（活动预告/WPS表单/群公告）、字段边界截断（时间/地点后不进标题）、主题字段取值、问候语与客套收尾剥离、宣讲会等长活动名不截半、单行通知不吞地点正文 |
 | `SegmentParserTest` | 多段选优：时间和事件分成两段时拼整体、两个短段拼起来也能解析、日期段在前/时间在另一段时优先带钟点、中文数字时间标题不抢事件名、只有时间仍能建 |
 | `ReminderPlanTest` | 什么时候响（含"提醒点已过"那类） |
 | `RemindStyleTest` | 四档的存储值稳定性、单条覆盖全局、脏值兜底 |
@@ -962,6 +978,8 @@ updateEventStyleDesc(vb)    // 刷新下面那行说明（和设置页共用 rem
 | `SearchTest` | 检索拆词 / 多词 AND / 归一化口径 / 高亮区间 / 命中片段 |
 | `CalTimeTest` | 全天日程 UTC 零点换算（东八区错一天的老坑） |
 | `ReviseTest` | 改期/取消/换地点句式、地点与时间的区分、上下午推断、改哪一条、该不该弹确认、改期带出新时段结束时间 |
+| `FieldReportedTest` | 真机反馈回归：提前15分钟不是改期、活动预告/WPS表单能解析、取消只认日期锚点（19号不误伤18号）、群闲聊不当日程、4号位不是4号 |
+| `MatchingAuditTest` | 匹配机制全量复查：时段词就近（前面「下午」不污染后面「上午」、晚会不是晚上）、提前入场/提前到教室/不能取消不是改期、否定句不改期、无「原定」改期取动词前小句、无锚点取消按二元组不按单字、2.5小时/3-5个不是日期、明天见/来不了了是闲聊、改为线上举行地点不带尾巴 |
 | `ReviseInboxTest` | 应用内改期待办：去重 / 上限 5 / 3 天过期 / 移除 |
 | `TimeChangedNoticeTest` | 「现时间有变」识别、旧版+新版取最后、正文重合选目标（单候选也要过门槛）、钟点解析失败不乱改、裸「时间调整」不误判 |
 | `EventMergeTest` | 截断版/完整版合并、改期前缀、全天与带钟点的同日判断、重复命中时补结束时间（两边都有则不猜） |
@@ -1099,8 +1117,8 @@ adb shell uiautomator dump && adb pull /sdcard/window_dump.xml
 
 ### 12.5 加一种改期 / 取消的说法
 
-1. 把动词加进 `Revise.RE_MOVE` 或 `Revise.RE_CANCEL`（取消类注意负向先行断言，
-   「不取消」不算）
+1. 把动词加进 `Revise.RE_MOVE` 或 `PhraseMatch.RE_CANCEL`（取消/改期类都要过
+   `PhraseMatch.isNegatedBefore`，「不能取消」「不用改到」不算）
 2. `ReviseTest` 补一条：**先断言它被判成 `Move`/`Cancel`，再断言新时间对不对**
 3. 用 `tools/notify-sim` 发一条真实文本，确认 `capture_log` 里是 `created` 而不是
    `skipped`（被过滤器拦了会显示原因）
@@ -1129,6 +1147,10 @@ adb shell uiautomator dump && adb pull /sdcard/window_dump.xml
     "消息被撤回"和"用户读完了"（微信读消息也会取消通知，同为 `REASON_APP_CANCEL`），
     据此自动删日程等于"一读消息日程就消失"。群通知又是合并重绘，新消息会把旧文本挤出，
     没法定位到具体哪条变了。所以只做语义层的改期/取消，不做通知层的事件追踪。
+10. **一条消息里同时说"取消"和另一件新日程**：`Revise.detect` 按整段判断，命中取消/改期后
+    整段不再作为新日程解析（不同消息段不受影响）。规则引擎假设"一段话一个意图"。
+11. **同一条通知一次携带多条互不相关的日程**：`SegmentParser.pick` 只返回最可信的一条，
+    其余日程段不会建。要区分"多段拼一件事"和"多件事各一段"需要重做分段签名，当前不做。
 
 ---
 
@@ -1138,11 +1160,11 @@ adb shell uiautomator dump && adb pull /sdcard/window_dump.xml
    被 `TextFilter.isSmallTalk` 当成闲聊丢掉（它没有"具体安排"的措辞），
    「会不开了」这种连时间词都没有的会被 `looksLikeSchedule` 先拦。两种情况下
    用户看到的都是"我点了取消，日程还在"，比不做更糟。
-   现在 `handleNotification` 里先算 `val revise = Revise.detect(joined)`，
-   `isRevision` 为真时跳过这两道门，但**白名单、长度、文件/资费类过滤仍然照跑**。
-   v1.52 修过一次回退：代码里曾多留了一份粗筛排在最前面（没有 `!isRevision`），
-   把「会不开了」这类不带时间词的取消/换地点通知直接挡掉。现在只保留
-   `!isRevision && !looksLikeSchedule(...)` 这一处。
+   现在 `handleNotification` 里对**每个新分段**先算 `Revise.detect(seg)`（2026-12-17 起逐段而非整条），
+   非 `None` 的段不再进日程解析；无锚点的 `Unclear` 交回正常解析（见 13.2 第 3 条）。
+   但**白名单、长度、文件/资费类过滤仍然照跑**。v1.52 修过一次回退：代码里曾多留了一份
+   粗筛排在最前面（没有 `!isRevision`），把「会不开了」这类不带时间词的取消/换地点通知
+   直接挡掉。
 2. **端到端必须用 `tools/notify-sim` 验**，不要只信单测。
    它有两个 flavor：`fakewx`（`applicationId = com.tencent.mm`，伪装微信）和
    `other`（普通包名，用来验白名单真的拦得住）。
@@ -1151,13 +1173,67 @@ adb shell uiautomator dump && adb pull /sdcard/window_dump.xml
    （中文可以走 `--es`，实测能正确传递；`adb shell input text` 不行）。
    验完记得 `adb uninstall com.tencent.mm`，否则真微信装不上。
 
+### 13.2 匹配机制全量复查（2026-12-17）
+
+逐文件重读 `Revise` / `DateTimeParser` / `TextFilter` / `SegmentParser` / `NotificationCaptureService` /
+`Repo` / `EventMerge` / `EventConflict`，复现并修掉六类问题（`MatchingAuditTest` 逐条钉住）：
+
+1. **时段词取全文第一个**：`RE_PERIOD.find(text)` 不就近，`下午有讲座，明天上午9点开会`
+   被推成 21:00；全局 `contains("晚")` 让 `明早7点在晚会排练室集合` 变 19:00。现在只取紧挨
+   钟点（前 4 字内、或包含在 `PERIOD_TIME` 片段内）的时段词；裸「晚/夜」也只看紧邻字。
+2. **普通通知被改期分支吞掉**：`请提前入场`/`请提前报名`/`请提前到教室` 以前命中
+   `RE_MOVE` 或 `Relocate`（「到」剥完只剩「场」）；`不能取消报名` 被 `(?<![不没别])` 漏判成取消。
+   现在 `提前/提早` 无锚点时必须后面跟时长以外的时间（`到/至+时间`、`了`、句末）才算改期；
+   地点要求至少 2 字并剥掉 `举行/召开/…` 尾巴；取消/改期动词前统一走 `PhraseMatch` 否定判断。
+3. **Unclear 无锚点不该吞掉整段**：`Service` 里把 `Unclear && !worthAsking` 视为 `None`，
+   交回正常日程解析；有锚点的 Unclear 仍发确认。修复前「明天下午3点开会，请提前入场」
+   会只记一条"像改期"日志、日程建不出来。
+4. **没写「原定」的改期**：`oldFor()` 先取「原定…的」；没有就取动词前最后一个小句，
+   `明天下午3点的会改到4点` 现在能抽出旧时间 15:00、新时间 16:00；`oldChunkBefore` 取
+   离动词最近的一次「原定/原来」。
+5. **无锚点取消单字误配**：`我取消了` 曾因「取」字命中「取快递」并标取消。改期/换地点
+   走 `pickByContent`（8 个二元组），取消无锚点时也走二元组（门槛 1、需唯一领先）。
+6. **数字与闲聊误报**：`2.5小时`/`3-5个` 被当 2 月 5 日/3 月 5 日 —— `RE_MD2`/`RE_MD3` 与
+   `TextFilter` 增加单位负向前瞻（不含号/日/月，保留 `10-25号`）；`RE_DAY_ONLY` 排除「第N日」；
+   `isSmallTalk` 去掉裸「见」、加 `CHAT_HINTS`（来不了/去不了/再说…），「明天见」「明天来不了了」
+   不再进解析。**顺序**：事件词（`EVENT_WORDS`）优先于 `CHAT_HINTS` —— 「明天开会，具体时间回头再说」
+   含「回头」但明确说了开会，不能被闲聊词吞掉。
+7. **只给日期的取消整天窗口**：`19号的期末考取消了` 走 `dayOnly=true` 取 12-19 全天候选时，
+   同样用 `pickByContent`（门槛 1）而不是单字 `pick`，同一天有「取快递」也不会被「取」字搅成两个候选。
+
+**仍存在的边界（见 13 已知限制）**：一条消息里同时写「取消」和另一件新日程时只走取消分支；
+同一条通知一次携带多条独立日程只建最可信的一条。
+
+### 13.3 标题抽取（2026-12-18）
+
+标题由 `DateTimeParser.buildTitle()` 负责，按顺序：
+
+1. **开头【】标题**：`pickBracketTitle()`。允许前面只有空白/emoji/问候语/到场提醒行
+   （「‼️请提前15分钟到场！」+ 下一行【主题活动】）以及**整行只有角标**的行（「【提醒】」+ 下一行
+   【期末复习讲座】）。栏目标签不当标题：`isGenericTag()`
+   匹配 `TAG_BLACKLIST` 或「前缀为空/栏目标签 + TAG_SUFFIX（预告/公告/通知/表单/接龙…）」，
+   如【活动预告】【WPS表单】【群公告】；【第11届…成立大会举办通知】这种真标题保留。
+2. **正文逐行候选**：先 `cut(text, spans)` 挖掉日期/时段；每行先看字段标签
+   （`RE_FIELD_INLINE`）——行首是「时间/地点/着装…」整行跳过，「主题/名称/内容：xxx」直接取
+   `主题：xxx`；行内出现「时间：/地点：…」从标签处截断，后面的元信息不进标题。
+3. **每行按句读切句**，`sanitizeRaw()` 清洗：HTML 实体/`<br>` 在 `normalize()` 解码；URL 剔除；
+   发言人前缀、称呼问候（`RE_GREETING`，单字称呼必须跟标点，避免吃掉「家长会」；「大家好 / 各位同学大家好」
+   循环剥两层）、竖线栏目标签（`RE_BANNER_PREFIX`：「活动预告|…」，冒号形式「会议提醒：」是标题要留）、
+   客套收尾（`RE_COURTESY_TAIL`：请准时参加/请家长准时参加/请提前入场/请提前签到/不见不散/预留时间…）、
+   相对日期词（明天/今天…）、行首孤立时段词、残留时间数字。
+4. **选句**：优先 `EVENT_WORDS` 命中（已补宣讲会/分享会/说明会/招聘会/双选会/运动会/晚会/汇演/
+   大赛/决赛/社团/志愿/仪式/开幕/闭幕/补课/调课/家长会等大学生高频词）；都没有取第一条非问候
+   非提醒的候选。`trimEventPreamble()` 剥「学院定在/宣传部将于」和「线上召开/在礼堂举办」前缀
+   （动词前允许 1–10 字修饰，非贪婪停在第一个动词上）。
+5. **截断**：`TITLE_MAX = 30`（列表两行放得下），优先在句读处截，不再把活动名截成半个词。
+
 ---
 
 ## 14. 每次改完的收尾清单
 
 ```bash
 # 1. 单测 + lint
-./gradlew testDebugUnitTest lintDebug      # 必须 361 条全绿、0 error
+./gradlew testDebugUnitTest lintDebug      # 必须 411 条全绿、0 error
 
 # 2. 版本号 +1（versionCode + versionName）
 # 3. README.md 加一节「### vX.Y —— 一句话说清改了什么」，讲清"为什么"
@@ -1191,4 +1267,4 @@ v1.34 起应用没有任何外部依赖。
 > 宁可少记一条，不要记错一条；宁可多写一段注释，不要留一个"看起来能跑"的猜测；
 > 所有判断逻辑都抽成纯函数并且有单测；改行为之前先想清楚 Android 的规范边界在哪。
 
-照这个脾气改代码，就不会把已有的 361 条测试和保护机制一条条拆掉。
+照这个脾气改代码，就不会把已有的 411 条测试和保护机制一条条拆掉。

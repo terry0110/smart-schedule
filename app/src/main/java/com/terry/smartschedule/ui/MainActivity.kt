@@ -230,15 +230,19 @@ class MainActivity : AppCompatActivity() {
             b.etSearch.setSelection(b.etSearch.text?.length ?: 0)
         }
 
-        // 从「改期没认准」通知点进来。转屏重建时不重复弹
+        // 从「改期没认准」/「日程可能被取消」通知点进来。转屏重建时不重复弹
         // （savedInstanceState != null 说明是恢复，不是新点进来的）
-        if (savedInstanceState == null) handleReviseIntent(intent)
+        if (savedInstanceState == null) {
+            handleReviseIntent(intent)
+            handleCancelIntent(intent)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleReviseIntent(intent)
+        handleCancelIntent(intent)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -613,6 +617,55 @@ class MainActivity : AppCompatActivity() {
         ReviseInbox.add(item)
         updateReviseBanner()
         openReviseItem(item)
+    }
+
+    /**
+     * 从「有一条日程可能被取消」通知点进来：弹确认框，用户点「标为已取消」才改库。
+     *
+     * 取消不再自动落库 —— 通知识别只是「像取消」，真正要不要标取消由用户决定。
+     * 参数都在 PendingIntent extras 里，进程被杀也能照常弹框。
+     */
+    private fun handleCancelIntent(intent: Intent?) {
+        if (intent?.action != NotifyAction.ACTION_CANCEL_CONFIRM) return
+        // 消费掉，避免同一个 intent 被重复处理
+        intent.action = null
+
+        val eventId = intent.getLongExtra(NotifyAction.EXTRA_CANCEL_EVENT_ID, -1L)
+        val text = intent.getStringExtra(NotifyAction.EXTRA_CANCEL_TEXT).orEmpty()
+        Notifications.clearCancelAsk(this)
+        if (eventId <= 0) return
+
+        lifecycleScope.launch {
+            val target = Repo.findById(eventId)
+            if (target == null || target.revoked) {
+                toast("这条日程已经不存在或已取消")
+                reload()
+                return@launch
+            }
+            val msg = buildString {
+                append("「").append(target.title).append("」\n")
+                append(TimeFmt.summary(target.startAt, target.hasTime, target.location)).append("\n\n")
+                append("通知里说这件事取消了。确认后这条会标为「已取消」并停掉提醒，不会删除。\n\n")
+                append("通知原文：").append(text.take(120))
+            }
+            MaterialAlertDialogBuilder(this@MainActivity)
+                .setTitle("确认取消这条日程？")
+                .setMessage(msg)
+                .setNegativeButton("保留日程", null)
+                .setPositiveButton("标为已取消") { _, _ -> confirmCancel(target, text) }
+                .show()
+        }
+    }
+
+    /** 用户确认取消：标 `revoked` + 撤提醒，和之前在通知监听里做的落地动作一致 */
+    private fun confirmCancel(target: Event, text: String) {
+        lifecycleScope.launch {
+            val reason = if (Prefs.saveEventNote) "据通知：${text.take(80)}" else "据通知取消"
+            Repo.revoke(target.id, reason)
+            Notifications.clearRemind(this@MainActivity, target.id)
+            toast("已标为取消：${target.title}")
+            reload()
+        }
     }
 
     /** 主界面横幅：列出内存里所有待处理的改期，选一条 */
@@ -1152,11 +1205,14 @@ class MainActivity : AppCompatActivity() {
             remindStyle = currentEventStyle(vb),
             pending = false,
             pendingReason = null,
-            // 没选就按内容判断：手输"明天高数作业"也能自动落到学习
+            // 没选就按内容判断：和识别预览用同一套输入（标题 + 地点 + 原文），
+            // 否则预览里显示「看到颁奖，归到社团」，保存后却变成「其他」
             category = if (sheetCatTouched) {
                 selectedCategory(vb).key
             } else {
-                CategoryRules.classify("$title ${location.orEmpty()}").key
+                CategoryRules.classify(
+                    "$title ${location.orEmpty()} ${lastRaw.take(200)}"
+                ).key
             }
         )
 

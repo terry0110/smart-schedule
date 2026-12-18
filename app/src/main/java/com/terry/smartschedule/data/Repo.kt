@@ -353,12 +353,19 @@ object Repo {
      * 单独暴露成函数，是因为「自动改」和「让用户选」用的是同一批候选：
      * 如果两边各查一套，会出现"自动改说没有、确认界面却列出来"的矛盾。
      */
-    suspend fun reviseCandidates(oldStartAt: Long?): List<Event> = withContext(Dispatchers.IO) {
-        val (from, to) = if (oldStartAt != null) {
-            (oldStartAt - 30 * 60_000L) to (oldStartAt + 30 * 60_000L)
-        } else {
-            val now = System.currentTimeMillis()
-            now to (now + 2 * 24 * 3600_000L)
+    suspend fun reviseCandidates(oldStartAt: Long?, dayOnly: Boolean = false): List<Event> = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val (from, to) = when {
+            oldStartAt != null && dayOnly -> {
+                // 原文只给了日期（「19号的期末考取消了」）：整个自然日都是窗口
+                val zone = java.time.ZoneId.systemDefault()
+                val day = java.time.Instant.ofEpochMilli(oldStartAt).atZone(zone).toLocalDate()
+                val start = day.atStartOfDay(zone).toInstant().toEpochMilli()
+                val end = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() - 1
+                start to end
+            }
+            oldStartAt != null -> (oldStartAt - 30 * 60_000L) to (oldStartAt + 30 * 60_000L)
+            else -> now to (now + 2 * 24 * 3600_000L)
         }
         helper.readableDatabase.query(
             EventDb.TABLE, null,
@@ -381,11 +388,15 @@ object Repo {
     suspend fun findReviseTarget(
         oldStartAt: Long?,
         titleHint: String,
-        /** true = 没有旧时间锚点（「时间有变」），用正文重合度挑，见 [Revise.pickByContent] */
-        byContent: Boolean = false
+        /** true = 没有旧时间锚点（「时间有变」/无锚点取消），用正文重合度挑，见 [Revise.pickByContent] */
+        byContent: Boolean = false,
+        /** true = oldStartAt 只有日期，候选取那一整天 */
+        dayOnly: Boolean = false,
+        /** 正文重合门槛：无锚点的短取消句由调用方放宽到 1 个二元组 */
+        minOverlap: Int = Revise.MIN_CONTENT_OVERLAP
     ): Event? {
-        val cands = reviseCandidates(oldStartAt)
-        return if (byContent) Revise.pickByContent(cands, titleHint)
+        val cands = reviseCandidates(oldStartAt, dayOnly)
+        return if (byContent) Revise.pickByContent(cands, titleHint, minOverlap)
         else Revise.pick(cands, titleHint)
     }
 

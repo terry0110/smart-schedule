@@ -69,8 +69,14 @@ object Revise {
             val newLocation: String
         ) : Verdict
 
-        /** 取消。旧时间为 null 时只能靠标题找 */
-        data class Cancel(val oldStartAt: Long?) : Verdict
+        /**
+         * 取消。旧时间为 null 时只能靠标题找。
+         *
+         * @param oldDateOnly true 表示原文只给了日期（「19号的期末考取消了」），
+         *        候选要按那一天整天找，不能只按 oldStartAt 的 ±30 分钟 —— 解析器把
+         *        只有日期的结果放在 09:00，拿它去卡半小时窗口会把当天的考试漏掉。
+         */
+        data class Cancel(val oldStartAt: Long?, val oldDateOnly: Boolean = false) : Verdict
 
         /**
          * 看着像改期，但关键信息不全 —— 不动数据。
@@ -88,8 +94,30 @@ object Revise {
     /** 「原定 / 之前说的」这类对旧时间的引用 */
     private val RE_OLD_REF = Regex("(原定|原本|原来|原先|之前说的|之前定的|之前那个|前面说的|刚刚说的)")
 
-    /** 改期动词。带地点语气的「换到 / 移到 / 搬到 / 调到」也算 —— 具体是改时间还是改地点，由动词后的内容决定 */
-    private val RE_MOVE = Regex("(推迟|延期|延后|顺延|提前|提早|推前|改到|改在|改为|改成|调整到|调整至|挪到|挪至|换到|移到|搬到|调到)")
+    /**
+     * 改期动词。带地点语气的「换到 / 移到 / 搬到 / 调到」也算 —— 具体是改时间还是改地点，由动词后的内容决定。
+     *
+     * 「提前 / 提早」是不是改期由 [findMove] 按上下文判断：它们同时是普通通知里的
+     * 高频词（「请提前15分钟签到」「请提前入场」「请提前报名」），不能一律当改期动词。
+     */
+    private val RE_MOVE = Regex(
+        "(推迟|延期|延后|顺延|推前|改到|改在|改为|改成|调整到|调整至|挪到|挪至|换到|移到|搬到|调到|提前|提早)"
+    )
+
+    /** 「提前」后面紧跟时长（「提前15分钟签到」）—— 是到场提醒，不是把会改早 */
+    private val RE_DURATION_AFTER =
+        Regex("""^(?:\d+|半|[一二两三四五六七八九十]+)\s*个?\s*(?:分钟|分|小时|天|周|星期|日)""")
+
+    /**
+     * 「提前到 / 提前至」后面必须真的接时间，才算改期：
+     * 「提前到3点」「提前到明天」「提前至周五」是改期；
+     * 「提前到教室」「提前至会场」是到场提醒，不是改期。
+     */
+    private val RE_TIME_AFTER_PREP = Regex(
+        """^(?:到|至)\s*(?:今天|明天|后天|大后天|今晚|明早|明晚|今早|本周|这周|下周|周[一二三四五六日天]""" +
+            """|星期|礼拜|上午|下午|中午|晚上|早上|凌晨|傍晚""" +
+            """|[0-9一二两三四五六七八九十]+\s*[点时号日]|[0-9]{4}|[0-9]{1,2}\s*[/-]\s*[0-9]{1,2})"""
+    )
 
     /**
      * 没有「原定」，但明说时间变了：「现时间有变」「时间改了」。
@@ -108,8 +136,7 @@ object Revise {
     private val RE_TIME_CHANGED =
         Regex("(时间有变|时间有变更|时间有调整|时间被调整|时间改了|改了时间|时间有改动|现有变)")
 
-    /** 「不取消」「没取消」不算取消 */
-    private val RE_CANCEL = Regex("(?<![不没别])(取消|不开了|不办了|不搞了|作废|撤销)")
+    /** 「不取消」「没取消」「不能取消」「没有取消」都不算取消，见 [PhraseMatch] */
 
     /** 片段里有没有明说上下午 */
     private val RE_MERIDIEM = Regex("(上午|早上|下午|中午|晚上|傍晚|凌晨)")
@@ -120,12 +147,14 @@ object Revise {
     /**
      * 地点形态词。**不能只靠「在」判断** —— 「在图书馆开会」是正常日程，不是地点变更。
      * 这里要求动词后面真的出现这些字，才认为它是一句换地点的话。
+     * 「场」要排除「入场 / 进场 / 出场」这类动宾词。
      */
-    private val RE_PLACE_HINT = Regex("(楼|栋|座|室|馆|厅|场|区|园|院|层|食堂|宿舍|操场|线上|腾讯会议|钉钉)")
+    private val RE_PLACE_HINT = Regex("(楼|栋|座|室|馆|厅|(?<![入进出])场|区|园|院|层|食堂|宿舍|操场|线上|腾讯会议|钉钉)")
 
-    /** 地点片段里一旦出现这些，就说明是时间不是地点（「改到明天下午3点」） */
+    /** 地点片段里一旦出现这些，就说明是时间不是地点（「改到明天下午3点」「推迟半个小时」） */
     private val RE_TIME_IN_CHUNK = Regex(
-        "([0-9一二三四五六七八九十]\\s*[点时])|(今天|明天|后天|大后天|今晚|明早|明晚|上午|下午|中午|晚上|傍晚|凌晨|周[一二三四五六日天])"
+        "([0-9一二三四五六七八九十]\\s*[点时])|(今天|明天|后天|大后天|今晚|明早|明晚|上午|下午|中午|晚上|傍晚|凌晨|周[一二三四五六日天])" +
+            "|([0-9一二三四五六七八九十]+\\s*(?:分钟|小时))"
     )
 
     private val CN_DIGIT = mapOf(
@@ -151,11 +180,9 @@ object Revise {
         val t = text.trim()
         if (t.isEmpty()) return Verdict.None
 
-        val move = RE_MOVE.find(t)
-        val cancel = RE_CANCEL.find(t)
-        // 取最后一次「时间有变」：同一条通知里可能把旧版和新版都贴出来，
-        // 最后一版才是用户要的。用第一次会在「…下周六…和…时间有变…下周日…」里选错。
         val timeChanged = RE_TIME_CHANGED.findAll(t).lastOrNull()
+        val move = findMove(t, timeChanged != null)
+        val cancel = PhraseMatch.findCancel(t)
 
         // 既像改期又像取消时，先看改期那半能不能给出新时间：
         //   「会取消了，改到下周」→ 能给出新时间，这是延期，按改期处理
@@ -165,7 +192,7 @@ object Revise {
             val mv = detectMove(t, move.range, now)
             if (mv is Verdict.Move || mv is Verdict.Relocate) return mv
             if (cancel != null) {
-                return Verdict.Cancel(parseOld(t, cancel.range.first, now)?.dt?.let(::toMillis))
+                return cancelVerdict(t, cancel.range.first, now)
             }
             // 「原定…」的改期没抽出新时间，但句子里还写了「时间有变」时，
             // 再给这个更宽松的入口一次机会（它会在整段里找日期，而不是只看一个逗号）
@@ -176,12 +203,47 @@ object Revise {
             return mv
         }
         if (cancel != null) {
-            return Verdict.Cancel(parseOld(t, cancel.range.first, now)?.dt?.let(::toMillis))
+            return cancelVerdict(t, cancel.range.first, now)
         }
         if (timeChanged != null) {
             return detectTimeChanged(t, timeChanged.range, now)
         }
         return Verdict.None
+    }
+
+    /**
+     * 找第一个**真正在说改期**的动词位置。
+     *
+     * 两类命中要跳过：
+     * 1. 被否定的：「不用改到后天」「不要推迟到」—— 不是改期指令；
+     * 2. 普通通知里的「提前」：「请提前入场」「请提前报名」「提前做好」。
+     *    只有在有旧时间锚点（「原定…」/「时间有变」）时，或后面明确接
+     *    「到/至/了」或句末时，才认为它是在说把某场会改早。
+     *    「请提前15分钟签到」即使没有锚点也要跳过（时长是到场提醒）。
+     *
+     * 注意是遍历所有命中、取第一个有效的：句子里先出现「请提前入场」、
+     * 后面才是「会议改到3点」时，不能因为第一个被跳过就整句都不认。
+     */
+    private fun findMove(t: String, hasTimeChanged: Boolean): MatchResult? {
+        for (m in RE_MOVE.findAll(t)) {
+            if (PhraseMatch.isNegatedBefore(t, m.range.first)) continue
+            val word = m.value
+            if (word == "提前" || word == "提早") {
+                val anchored = hasTimeChanged ||
+                    RE_OLD_REF.findAll(t).any { it.range.first < m.range.first }
+                if (!anchored) {
+                    val after = t.substring(m.range.last + 1).trimStart()
+                    if (RE_DURATION_AFTER.containsMatchIn(after)) continue
+                    val first = after.firstOrNull()
+                    val ok = first == null ||
+                        first in "了，,。.;；！!？? \t\n" ||
+                        RE_TIME_AFTER_PREP.containsMatchIn(after)
+                    if (!ok) continue
+                }
+            }
+            return m
+        }
+        return null
     }
 
     /**
@@ -192,7 +254,7 @@ object Revise {
      * 时间在很后面，截断了就什么都拿不到。
      */
     private fun detectTimeChanged(t: String, range: IntRange, now: LocalDateTime): Verdict {
-        val oldStart = parseOld(t, range.first, now)?.dt
+        val oldStart = oldFor(t, range.first, now)?.dt
         val oldMs = oldStart?.let(::toMillis)
 
         // 只取标记后面 160 字：再长的通告通常也把新时间写在开头附近，
@@ -232,7 +294,9 @@ object Revise {
     }
 
     private fun detectMove(t: String, range: IntRange, now: LocalDateTime): Verdict {
-        val oldParsed = parseOld(t, range.first, now)
+        // 旧时间先看「原定…的」，没有就看动词前最后一个小句（「明天下午3点的会改到4点」）。
+        // 以前只认前者，这类没写「原定」的改期会因为只有钟点被判 Unclear 而漏掉。
+        val oldParsed = oldFor(t, range.first, now)
         val oldStart = oldParsed?.dt
         val oldMs = oldStart?.let(::toMillis)
 
@@ -309,7 +373,7 @@ object Revise {
      * 3. 长度 ≤30、在第一个标点处截断，并且剥掉句尾语气词（"换到B栋301了"）。
      */
     private fun locationAfter(text: String, moveEnd: Int): String? {
-        val chunk = text.substring(moveEnd + 1)
+        var chunk = text.substring(moveEnd + 1)
             .trimStart('至', '到', '为', '成', '在', '：', ':', ' ', '　')
             .substringBefore('，').substringBefore('。')
             .substringBefore('；').substringBefore(';')
@@ -317,33 +381,34 @@ object Revise {
             .trim()
             .trimEnd('了', '吧', '哦', '呢', '啊')
             .trim()
+        // 「改为线上举行」→「线上」：把跟在地址后面的动作尾巴剥掉
+        for (v in LOC_TAIL_VERBS) {
+            if (chunk.length > v.length + 1 && chunk.endsWith(v)) {
+                chunk = chunk.dropLast(v.length).trim()
+            }
+        }
 
-        if (chunk.isEmpty() || chunk.length > 30) return null
+        // 单个字（「提前到场」把「到」剥完只剩「场」）不是地点
+        if (chunk.length < 2 || chunk.length > 30) return null
         if (RE_TIME_IN_CHUNK.containsMatchIn(chunk)) return null
         if (!RE_PLACE_HINT.containsMatchIn(chunk)) return null
         return chunk
     }
 
+    /** 地点后面常跟的动作词，抽出地点时要去掉 */
+    private val LOC_TAIL_VERBS = listOf("举行", "召开", "进行", "开展", "举办")
+
     // ---------------- 选哪一条 ----------------
 
     /**
-     * 从时间窗口内的候选里挑出「这次改的是哪一条」。
+     * 「选哪一条」的匹配。
      *
-     * 抽成纯函数而不是写在 [com.terry.smartschedule.data.Repo] 里，是因为
-     * "挑错一条"是这个功能最危险的失败方式 —— 用户的时间被悄悄挪走，他很难发现。
-     * 这里必须能被单测逐条钉住。
-     *
-     * 规则：
-     * - 只有一条 → 就是它；
-     * - 多条 → 用通知原文里的字去筛，**剩下唯一一条才算数**；
-     * - 筛完还是多条 / 一条都不剩 → null，宁可不改。
-     *
-     * @param candidates 已经按时间窗口过滤过的日程（调用方负责过滤已完成/已取消/待确认）
-     * @param titleHint  传整句通知原文
+     * 多候选时用标题重叠筛，单候选时**也要求至少有一个字对得上** —— 没有旧时间锚点时，
+     * 候选窗口是"接下来两天"，此刻"只有一条"并不代表就是它。真机上就发生过：
+     * 一句「（19号的期末考取消了）」把两天里唯一一条不相干的宣讲会标成了取消。
      */
     fun pick(candidates: List<Event>, titleHint: String): Event? {
         if (candidates.isEmpty()) return null
-        if (candidates.size == 1) return candidates[0]
         val hint = TextNorm.key(titleHint).toSet()
         if (hint.isEmpty()) return null
         val hit = candidates.filter { e ->
@@ -363,7 +428,11 @@ object Revise {
      *
      * 不满足就返回 null，交给人工确认。没有时间锚点时，这是唯一不靠猜的办法。
      */
-    fun pickByContent(candidates: List<Event>, titleHint: String): Event? {
+    fun pickByContent(
+        candidates: List<Event>,
+        titleHint: String,
+        minOverlap: Int = MIN_CONTENT_OVERLAP
+    ): Event? {
         if (candidates.isEmpty()) return null
         // 只有一条候选也不能直接认领：无旧时间锚点时，它可能只是"未来两天里唯一一条"，
         // 和这条通知毫无关系。必须同样过正文重合门槛，否则就是静默改错日程。
@@ -382,14 +451,17 @@ object Revise {
 
         val scored = candidates.map { it to score(it) }.sortedByDescending { it.second }
         val best = scored[0]
-        if (best.second < MIN_CONTENT_OVERLAP) return null
+        if (best.second < minOverlap) return null
         val runnerUp = scored.getOrNull(1)
         if (runnerUp != null && best.second < runnerUp.second * 2) return null
         return best.first
     }
 
-    /** 正文重合度门槛。低于它说明只命中了公共词，不足以定位 */
-    private const val MIN_CONTENT_OVERLAP = 8
+    /**
+     * 正文重合度门槛。低于它说明只命中了公共词，不足以定位。
+     * 无锚点的取消句很短（「会议取消了」），由调用方传 1 个二元组作为门槛。
+     */
+    const val MIN_CONTENT_OVERLAP = 8
 
     /**
      * 信息不全时，值不值得发通知打扰用户。
@@ -415,17 +487,45 @@ object Revise {
 
     /** 取「原定 … 的」里那段时间，切到第一个「的」为止；没有「的」就取前 12 个字 */
     private fun oldChunkBefore(text: String, moveStart: Int): String {
-        val ref = RE_OLD_REF.find(text) ?: return ""
-        if (ref.range.first >= moveStart) return ""
+        // 动词前面可能出现多个「原来/原定」：取**离动词最近**的那一个，
+        // 否则前面一句里的「原来」会把真正的时间锚点挡掉。
+        val ref = RE_OLD_REF.findAll(text).lastOrNull { it.range.first < moveStart } ?: return ""
         val raw = text.substring(ref.range.last + 1, moveStart)
         val cut = raw.indexOf('的')
         return (if (cut > 0) raw.substring(0, cut) else raw.take(12)).trim()
     }
 
-    private fun parseOld(text: String, before: Int, now: LocalDateTime): Parsed? {
-        val chunk = oldChunkBefore(text, before)
-        if (chunk.isBlank()) return null
-        return parseChunk(chunk, now)
+    private fun oldFor(text: String, verbStart: Int, now: LocalDateTime): Parsed? {
+        val chunk = oldChunkBefore(text, verbStart)
+        if (chunk.isNotBlank()) parseChunk(chunk, now)?.let { return it }
+        return parseOldFromClause(text, verbStart, now)
+    }
+
+    /**
+     * 取消句的旧时间锚点。
+     *
+     * 先走「原定 … 的」那套；没有「原定」时，用取消动词前**最后一个小句**当锚点：
+     * 「（19号的期末考取消了）」→「19号的期末考」→ 12 月 19 日。
+     *
+     * 不这样做时 oldStartAt 为 null，候选窗口会放大到"未来两天"，只要库里恰好只有
+     * 一条日程就会被无脑取消（真机实测：19 号的期末考取消了，18 号的宣讲会没了）。
+     */
+    private fun cancelVerdict(t: String, cancelStart: Int, now: LocalDateTime): Verdict.Cancel {
+        val old = oldFor(t, cancelStart, now)
+        return Verdict.Cancel(
+            oldStartAt = old?.dt?.let(::toMillis),
+            oldDateOnly = old != null && !old.hasTime
+        )
+    }
+
+    private fun parseOldFromClause(text: String, before: Int, now: LocalDateTime): Parsed? {
+        val head = text.substring(0, before.coerceAtMost(text.length))
+        val clause = head.split('，', '。', '；', ';', '！', '!', '？', '?', '\n')
+            .lastOrNull { it.isNotBlank() }?.trim()
+            ?: return null
+        val cleaned = clause.trimStart('（', '(', '【', '[', '「', '“', '"', ' ', '　')
+        if (cleaned.length < 2) return null
+        return parseChunk(cleaned, now)
     }
 
     /** 改期动词后面那段时间，去掉「至/到/为/成/在」这类连接词，并在第一个标点处截断 */

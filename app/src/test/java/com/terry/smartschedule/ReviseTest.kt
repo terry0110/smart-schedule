@@ -252,7 +252,9 @@ class ReviseTest {
     }
 
     @Test
-    fun `取消和普通消息不弹确认`() {
+    fun `取消不走Unclear确认路径但识别保留`() {
+        assertTrue(Revise.detect("原定明天的会取消了", now) is Revise.Verdict.Cancel)
+        // worthAsking 只管「像改期但信息不全」那一类；取消有自己的确认通知链路
         assertTrue(!Revise.worthAsking(Revise.detect("原定明天的会取消了", now)))
         assertTrue(!Revise.worthAsking(Revise.detect("明天下午三点开会", now)))
     }

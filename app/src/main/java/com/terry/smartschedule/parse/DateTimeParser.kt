@@ -83,32 +83,44 @@ object DateTimeParser {
         val needsConfirm: Boolean get() = warnings.isNotEmpty()
     }
 
-    /** 标题最多这么长，超了在句读处截断 */
-    private const val TITLE_MAX = 24
+    /** 标题最多这么长，超了在句读处截断（列表标题两行，30 字以内放得下） */
+    private const val TITLE_MAX = 30
 
     // ---------- 正则（改这里请同步回归测试 DateTimeParserTest + 通知语料） ----------
     private val RE_FULL = Regex("""(?<y>\d{4})\s*[-/年.]\s*(?<m>\d{1,2})\s*[-/月.]\s*(?<d>\d{1,2})\s*[日号]?""")
     private val RE_MD = Regex("""(?<m>\d{1,2})\s*月\s*(?<d>\d{1,2})\s*[日号]?""")
+    /**
+     * 数字后面跟着这些单位时，前面的 `2.5` / `3-5` 是数量或时长，不是日期。
+     * 真机语料里「明天跑2.5小时」「帮我带3-5个苹果」都被解析成了具体某一天。
+     * 刻意不含「号/日/月」——「10-25号」「3-5日」本来就是日期写法。
+     */
+    private const val UNIT_AFTER =
+        """(?:小时|分钟|分|秒|公里|千克|公斤|斤|里|米|克|元|块|万|千|百|亿|倍|次|个|人|天|周|星期|年|楼|层|栋|室|折|度|岁|件|张|份|瓶|盒|包|袋|箱|台|辆|本|页|%|％|℃)"""
+
     /** 10-25 / 10/25；后面跟"月"的是月份区间（11-12月），不能当日期 */
-    private val RE_MD2 = Regex("""(?<![\d:A-Za-z.])(?<m>\d{1,2})\s*[/-]\s*(?<d>\d{1,2})(?![\d:月A-Za-z])""")
+    private val RE_MD2 = Regex(
+        """(?<![\d:A-Za-z.])(?<m>\d{1,2})\s*[/-]\s*(?<d>\d{1,2})(?![\d:月A-Za-z]|\s*$UNIT_AFTER)"""
+    )
     // 10.19 这种点分日期。
     // 前面不能紧邻数字/点/字母 —— 少了"字母"这半，v1.8、v2.0 里的 1.8 全会被当成
     // "1 月 8 日"，于是"smart-schedule-v1.8-debug.apk.1 已保存至…"这种下载完成通知
     // 会被建成一条日程（真机上就是这么误报的）。
     // 后面要紧跟字母也排除 —— `12.31lyd` 是微信昵称，不是 12 月 31 日；
     // 同时不影响 1.8-1.10 的区间写法（那里是"-数字"）。
-    private val RE_MD3 = Regex("""(?<![\d.A-Za-z])(?<m>\d{1,2})\s*\.\s*(?<d>\d{1,2})(?![\d.A-Za-z]|-[A-Za-z])""")
+    private val RE_MD3 = Regex(
+        """(?<![\d.A-Za-z])(?<m>\d{1,2})\s*\.\s*(?<d>\d{1,2})(?![\d.A-Za-z]|-[A-Za-z]|\s*$UNIT_AFTER)"""
+    )
     /**
      * 只有"几号"，没写月份："27号"、"15日"。
      *
      * 这是真机上暴露的漏洞：原文「截止到27号晚23:59」只认出 23:59，
      * 日期按"今天"算，地点还变成了「27号晚23:59」。
      *
-     * 后面排除一批量词 —— "3号线""2号门""5号楼""8号厅"里的"号"不是日期。
+     * 后面排除一批量词 —— "3号线""2号门""5号楼""8号厅""4号位""2号座"里的"号"不是日期。
      * 前面排除数字/月/点/冒号/斜杠，避免从 "10月25日"（RE_MD 已处理）、"10.25" 里再切一段。
      */
     private val RE_DAY_ONLY = Regex(
-        """(?<![\d.:：/])(?<d>\d{1,2})\s*[号日](?![号日线门楼院栋厅床柜桌窗口])"""
+        """(?<![\d.:：/第])(?<d>\d{1,2})\s*[号日](?![号日线门楼院栋厅床柜桌窗口位座排房车级班层区园馆室])"""
     )
     private val RE_NDAY = Regex("""(?<n>\d{1,2}|[一二两三四五六七八九十]+)\s*天[之以]?后(?:的)?""")
     private val RE_WEEK = Regex("""(?<p>下下|下个|下|本|这|这个|上个|上)?\s*(?:周|星期|礼拜)\s*(?<w>[一二三四五六日天1-7])""")
@@ -206,10 +218,12 @@ object DateTimeParser {
     )
     /** 开始时间后面的连接词："开始，" / "起，" / "，" */
     private val RE_START_GAP = Regex("""^\s*(?:开始|起)?\s*[，,、;；]?\s*""")
-    /** 取消类通知：命中这些就直接不建日程 */
-    private val CANCEL_WORDS = listOf(
-        "取消", "作废", "停办", "不开了", "不举行", "不再举行",
-        "没有会议", "没有活动", "没有安排"
+    /**
+     * 取消类通知：命中这些就直接不建日程
+     * （「不能取消」「没有取消」这类否定说法不算，统一交给 [PhraseMatch]）。
+     */
+    private val OTHER_CANCEL_WORDS = listOf(
+        "停办", "不举行", "不再举行", "没有会议", "没有活动", "没有安排"
     )
     /** 变更类关键词：出现这些说明是"改时间"，不能当取消处理 */
     private val CHANGE_WORDS = listOf(
@@ -240,25 +254,129 @@ object DateTimeParser {
     private val NOISE_PREFIX = listOf(
         "提醒我", "记得", "别忘了", "别忘记", "要记得", "需要", "请",
         "帮我", "麻烦", "我想", "我要", "安排", "有个", "有一个", "准时", "按时",
-        "另外", "此外", "还有", "ps", "PS", "ddl", "DDL"
+        "另外", "此外", "还有", "ps", "PS", "ddl", "DDL",
+        // 表单/接龙类通知的开头（「邀你填写「…统计」」）
+        "邀请你填写", "邀你填写", "邀请你参与", "邀你参与", "邀请你参加", "诚邀你参加",
+        "请大家填写", "请你填写", "请填写", "填写"
     )
     /** 带这些词的行才算"真正在说一件事"，用来跳过宣传口号；TextFilter 判闲聊时也用它 */
     internal val EVENT_WORDS = listOf(
         "活动", "会议", "大会", "培训", "讲座", "面试", "考试", "聚餐", "聚会",
         "典礼", "比赛", "演出", "报名", "提交", "作业", "打卡", "值班", "答辩",
         "体检", "开会", "集合", "上课", "课程", "排练", "签到", "汇报", "例会",
-        "班会", "党课", "招新", "换届", "截止", "领取", "填报", "填写"
+        "班会", "党课", "招新", "换届", "截止", "领取", "填报", "填写",
+        // 大学生通知里高频、但老词表没收的事件名（宣讲会/分享会/运动会这类）
+        "宣讲会", "分享会", "说明会", "招聘会", "双选会", "运动会", "晚会", "汇演",
+        "展映", "大赛", "竞赛", "决赛", "初赛", "复赛", "论坛", "沙龙", "工作坊",
+        "团建", "团日", "志愿", "招募", "仪式", "开幕", "闭幕", "彩排", "补课",
+        "调课", "停课", "升旗", "晨跑", "观影", "茶话会", "座谈会", "报告会",
+        "音乐会", "舞会", "游园会", "嘉年华", "文化节", "开题", "体测", "测验",
+        "实验", "组会", "家长会", "校友会"
     )
 
-    /** 【】里出现这些就不是标题，是角标 */
+    /** 【】里出现这些就不是标题，是角标（完全相等） */
     private val TAG_BLACKLIST = listOf(
         "提醒", "通知", "公告", "重要", "提示", "注意", "活动", "会议", "转发", "置顶"
     )
+
+    /**
+     * 角标后缀：「活动预告」「WPS表单」「群公告」这类是栏目标签，不是事件名。
+     * 只有「前缀为空或本身也是栏目标签」时才算 —— 「成立大会举办通知」这种真标题保留。
+     */
+    private val TAG_SUFFIX = listOf("预告", "公告", "通知", "提醒", "提示", "表单", "接龙", "投票", "问卷", "打卡", "置顶", "转发")
+    private val TAG_PREFIX = listOf(
+        "WPS", "活动", "群", "重要", "紧急", "温馨", "特别", "工作", "会议",
+        "讲座", "比赛", "培训", "社团", "学生会", "团委", "宣传部", "班"
+    )
+
+    /** 字段标签：「时间：」「地点：」「主题：」……行内出现即视为元信息边界 */
+    private val RE_FIELD_INLINE = Regex(
+        """((?:活动|培训|会议|集合|讲座|比赛)?(?:时间|地点|地址|会场|形式|内容|主题|对象|人员|着装|联系人|备注|费用|会议号|链接|报名方式))\s*[:：]"""
+    )
+
+    /** 这些字段的值本身就是标题（「主题：微电影颁奖典礼」） */
+    private val TITLE_FIELD_LABELS = setOf("主题", "活动主题", "名称", "活动名称", "标题", "内容", "活动内容")
+
+    /** 行首称呼/问候：「各位同学，」「家人们」；单字称呼（家长/同学/老师）必须跟标点，避免吃掉「家长会」 */
+    private val RE_GREETING = Regex(
+        """^(?:亲爱的)?(?:各位|全体|所有的?)?(?:同学们|同学|老师们|老师|家长们|家长|朋友们|朋友|家人们|家人|伙伴们|伙伴|宝子们|宝子|大家)""" +
+            """(?:[和与、](?:同学们|同学|老师们|老师|家长们|家长|朋友们|朋友|大家))?(?:大家好|好|请注意|注意)?[，,、:：!！~～\s]+""" +
+            """|^(?:亲爱的)?(?:各位|全体|所有的?)?(?:同学们|老师们|家长们|朋友们|家人们|伙伴们|宝子们|各位同学|各位老师|各位家长|大家好|大家)""" +
+            """(?:[和与、](?:同学们|同学|老师们|老师|家长们|家长|朋友们|朋友|大家))?(?:请注意|注意)?"""
+    )
+
+    /** 残留的相对日期词：「明天下午3点的会」里的「明天」 */
+    private val RE_REL_DAY = Regex("""(?:大后天|后天|明天|明日|明早|明晚|今天|今日|今晚|今早)""")
+
+    /** 行首孤立的时段词：「下午，将召开…」 */
+    private val RE_LEAD_PERIOD = Regex("""^(?:凌晨|清晨|早上|早晨|上午|中午|下午|傍晚|晚上|夜里|夜晚)[，,、:：\s]+""")
+
+    /** 整句只有称呼/问候（「各位同学」「各位老师和同学大家好」） */
+    private val RE_GREETING_ONLY = Regex(
+        """^(?:亲爱的)?(?:各位|全体|所有的?)?(?:同学们|同学|老师们|老师|家长们|家长|朋友们|朋友|家人们|家人|伙伴们|伙伴|宝子们|宝子|大家)""" +
+            """(?:[和与、](?:同学们|同学|老师们|老师|家长们|家长|朋友们|朋友|大家))?(?:们)?(?:大家好|好)?[，,、:：!！~～\s]*$""" +
+            """|^大家好[，,、:：!！~～\s]*$"""
+    )
+
+    /** 整句只有到场提醒（「请提前15分钟到场」）—— 不是事件名 */
+    private val RE_REMINDER_ONLY = Regex(
+        """^(?:请|麻烦|烦请|记得|别忘了|请记得)?(?:大家|各位|全体|所有|同学们|家长们?|老师们?)?(?:提前|准时|按时|务必)?""" +
+            """\s*(?:\d+|[一二两三四五六七八九十]+)?\s*(?:分钟|分|小时|天)?\s*(?:微信)?(?:到场|入场|签到|参加|出席|集合|准时到|准时入场|准时到场)[!！。~～\s]*$"""
+    )
+
+    /** 标题末尾的客套话：「请准时参加」「不见不散」「欢迎大家参加」 */
+    private val RE_COURTESY_TAIL = Regex(
+        """[，,、。；;！!~～\s]*(?:""" +
+            """(?:请|烦请|望|希望)?(?:大家|各位|全体|所有|同学们?|家长们?|老师们?)?(?:准时|按时|务必|积极|踊跃|提前)?(?:参加|到场|出席|参会|参与|入场|签到|入会)(?:活动|会议|仪式)?[!！。~～\s]*$""" +
+            """|(?:欢迎|期待)(?:大家|各位|同学们?|您|你)?的?(?:参加|参与|到来|光临)[!！。~～\s]*$""" +
+            """|不见不散[!！。~～\s]*$""" +
+            """|谢谢(?:大家|各位|同学们?)?[!！。~～\s]*$""" +
+            """|特此通知[!！。~～\s]*$""" +
+            """|请(?:相互|互相)?转告[!！。~～\s]*$""" +
+            """|请知悉[!！。~～\s]*$""" +
+            """|请查收[!！。~～\s]*$""" +
+            """|(?:先到先得|坐满即止|额满即止|报满即止)[!！。~～\s]*$""" +
+            """|(?:请|麻烦|烦请)?(?:全体|各位|大家|同学们?)?(?:提前)?(?:预留出?|安排出?|腾出?)(?:好)?时间.*$""" +
+            """)"""
+    )
+
+    /** 通知正文里常见的前置说明：「学院定在…」「宣传部将于…」 */
+    private val RE_PREAMBLE = Regex(
+        """^[^，。！？；;、\s]{0,10}?(?:定在|定于|将于|将在|拟于|计划于|准备于|决定于|安排在|兹定于)\s*"""
+    )
+
+    /**
+     * 「线上召开中国…宣讲会」「在礼堂举办元旦文艺晚会」→ 取「召开/举办/举行/开展」后面的活动名。
+     * 动词前允许一小段（线上/礼堂…）修饰，非贪婪地停在第一个动词上。
+     */
+    private val RE_EVENT_VERB_HEAD = Regex(
+        """^(?:(?:线上|线下|网上|现场)|[^，。！？；;、\s]{1,10}?)?(?:召开|举办|举行|开展|组织|承办|协办)\s*(?:一场|一次|一届|本学期|本次|年度|第[一二三四五六七八九十\d]+届)?\s*"""
+    )
+
+    /** 句读切分（保留标点在句尾） */
+    private val RE_SENTENCE_BREAK = Regex("""(?<=[。！？!?~～；;])""")
+
+    /** URL / 域名：不能进标题 */
+    private val RE_URL = Regex(
+        """https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+""" +
+            """|(?:[a-zA-Z0-9-]+\.)+(?:com|cn|net|org|edu|gov|io|me|cc|top|xyz)(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?[A-Za-z0-9/]"""
+    )
+
+    /** 只剩字段名（「时间」「地点」）的残渣 */
+    private val RE_LABEL_ONLY = Regex(
+        """^(?:活动|培训|会议|集合|讲座)?(?:时间|地点|地址|形式|内容|人员|对象|着装|联系人|备注|费用|主题|名称|会议号|链接)$"""
+    )
+
+    /** HTML 实体（微信/QQ 通知里偶发 `&#13;&#10;` 这类转义换行） */
+    private val RE_HTML_ENT = Regex(
+        """&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|(amp|lt|gt|quot|apos|nbsp|ensp|emsp|middot|hellip|ldquo|rdquo|lsquo|rsquo));"""
+    )
+    private val RE_BR_TAG = Regex("""<\s*br\s*/?\s*>|</\s*(?:p|div|li)\s*>""", RegexOption.IGNORE_CASE)
     private val REL_DAYS = listOf(
         "大后天" to 3L, "后天" to 2L, "明天" to 1L, "明日" to 1L, "明早" to 1L, "明晚" to 1L,
         "今天" to 0L, "今日" to 0L, "今晚" to 0L, "今早" to 0L, "当天" to 0L
     )
-    private val TRAIL = " \t\n,，。.、;；:：-—_~·!！?？\"'“”‘’（）()【】[]".toCharArray()
+    private val TRAIL = " \t\n,，。.、;；:：-—_~·!！?？\"'“”‘’（）()【】[]‼⁉".toCharArray()
     /** 周几的中文数字，下标 0..6 对应周一..周日 */
     private val WEEK_CHARS = "一二三四五六日"
     private val CN_NUM = mapOf(
@@ -469,9 +587,40 @@ object DateTimeParser {
             }
         }
 
-        val pm = RE_PERIOD.find(text)
-        val period = pm?.value
-        val periodSpan = pm?.span()
+        // 时段词必须取**紧挨着这个钟点**的那个。
+        //
+        // 以前是 RE_PERIOD.find(text) 取全文第一个时段词，结果句子里前面出现别的
+        //「下午/晚上」时会把后面的时间改错 12 小时：
+        //   「下午有讲座，明天上午9点开会」→ 被当成下午 → 21:00
+        // 更离谱的是全局 contains("晚")：一句「明早7点在晚会排练室集合」里的「晚会」
+        // 会把 7 点推成 19:00。两处都会以 85 分自动入库，属于静默写错时间。
+        var period: String? = null
+        var periodSpan: Pair<Int, Int>? = null
+        timeSpan?.let { sp ->
+            val spanText = text.substring(sp.first, sp.second)
+            val lead = RE_PERIOD.find(spanText)?.takeIf { it.range.first == 0 }
+            if (lead != null) {
+                // 「晚上7」这种把时段包含在时间片段里的写法
+                period = lead.value
+                periodSpan = sp.first to (sp.first + lead.range.last + 1)
+            } else {
+                val from = maxOf(0, sp.first - 4)
+                val pre = text.substring(from, sp.first)
+                val near = RE_PERIOD.findAll(pre).lastOrNull()
+                if (near != null) {
+                    period = near.value
+                    periodSpan = (from + near.range.first) to (from + near.range.last + 1)
+                } else {
+                    // 口语里单字「晚/夜」紧贴在时间前：「晚8点」
+                    val trimmed = pre.trimEnd()
+                    if (trimmed.isNotEmpty() && (trimmed.last() == '晚' || trimmed.last() == '夜')) {
+                        period = trimmed.last().toString()
+                        val idx = from + trimmed.length - 1
+                        periodSpan = idx to (idx + 1)
+                    }
+                }
+            }
+        }
         val rawHour = hour
         if (rawHour != null && period != null) {
             hour = when {
@@ -480,10 +629,6 @@ object DateTimeParser {
                 period == "中午" -> if (rawHour in 1..3) rawHour + 12 else rawHour
                 else -> if (rawHour < 12) rawHour + 12 else rawHour
             }
-        } else if (rawHour != null && rawHour in 1..11 &&
-            (text.contains("晚") || text.contains("夜"))
-        ) {
-            hour = rawHour + 12
         }
         if (hour == 24) hour = 0
 
@@ -803,41 +948,142 @@ object DateTimeParser {
     }
 
     // ---------- 标题 ----------
+    /**
+     * 标题选择顺序：
+     *  1. 开头（允许前面只有问候语 / 到场提醒）的【】内容，且不是「活动预告 / 群公告 / WPS表单」这类栏目标签；
+     *  2. 正文逐行找候选：行内出现「时间：/地点：…」就从那里截断，后面的元信息不进标题；
+     *     整行是「主题：xxx」直接取 xxx；问候语、客套收尾（请准时参加）洗掉；
+     *     每行再按句读切句，优先带事件词的那句；
+     *  3. 都没有就整段洗一遍兜底。
+     */
     private fun buildTitle(text: String, spans: List<Pair<Int, Int>>, raw: String): String {
-        // 1) 开头【】里的中文标题优先 —— 群公告最规范的写法
-        RE_BRACKET.findAll(text).forEach { m ->
-            if (isLeadingNoise(text, m.range.first)) {
-                val inner = sanitize(m.groupValues[1])
-                if (inner.length in 2..TITLE_MAX && inner.any { isCjk(it) } &&
-                    TAG_BLACKLIST.none { inner == it }
-                ) return inner
+        // 1) 开头【】里的标题 —— 群公告最规范的写法
+        pickBracketTitle(text)?.let { return it }
+
+        // 2) 正文：挖掉已识别的时间/时段，逐行找候选
+        val body = cut(text, spans)
+        val lines = body.split('\n').map { it.trim() }.filter { it.isNotBlank() }
+        val cands = ArrayList<Pair<String, Boolean>>()
+
+        for (line in lines) {
+            val firstField = RE_FIELD_INLINE.find(line)
+            if (firstField != null && firstField.range.first == 0) {
+                // 整行以字段标签开头：只取「主题/名称/内容」这类本身就是标题的字段，其余整行跳过
+                RE_FIELD_INLINE.findAll(line).forEach { fm ->
+                    val label = fm.groupValues[1].trim()
+                    if (label in TITLE_FIELD_LABELS) {
+                        val rest = line.substring(fm.range.last + 1)
+                        val value = cutAtField(rest).trim()
+                        val v = sanitizeRaw(value)
+                        if (v.length >= 2) cands += (truncate("$label：$v") to true)
+                    }
+                }
+                continue
+            }
+
+            // 行内出现「时间：/地点：…」：只保留它前面的内容当标题候选
+            val head = cutAtField(line)
+            if (head.isBlank()) continue
+
+            for (sen in head.split(RE_SENTENCE_BREAK)) {
+                var c = sanitizeRaw(sen)
+                if (c.isEmpty()) continue
+                c = trimEventPreamble(c)
+                if (c.length < 2 || isNonTitleLine(c)) continue
+                val hasEvent = EVENT_WORDS.any { sen.contains(it) || c.contains(it) }
+                cands += (c to hasEvent)
             }
         }
 
-        // 2) 正文：挖掉已识别的时间/地点，取第一行
-        val body = cut(text, spans)
-        val line = body.lineSequence().firstOrNull { it.isNotBlank() } ?: body
-        // 3) 首句没有"事件感"就往后找一句带事件词的
-        //    （"指尖上的创意时光！" → "手工社即将开展第一次手工活动啦"）
-        val sentences = line.split(Regex("""(?<=[。！？!?~～])"""))
-        val picked = sentences.firstOrNull { sen ->
-            sen.any { isCjk(it) } && EVENT_WORDS.any { sen.contains(it) }
-        } ?: sentences.firstOrNull().orEmpty()
-        var title = sanitize(picked)
-        if (title.isEmpty()) title = sanitize(line)
-        if (title.isNotEmpty()) return title
+        cands.firstOrNull { it.second }?.let { return truncate(it.first) }
+        cands.firstOrNull()?.let { return truncate(it.first) }
+
+        // 3) 兜底：整段洗一遍
         return normalize(raw).let { s ->
             sanitize(s).ifEmpty { stripEmoji(s).take(TITLE_MAX).trim(*TRAIL) }
         }
     }
 
-    /** idx 之前是否只有空白/标点/emoji —— 用来判断【】是不是出现在开头 */
+    /** 开头【】里的标题；栏目标签（活动预告 / WPS表单 / 群公告）不算 */
+    private fun pickBracketTitle(text: String): String? {
+        RE_BRACKET.findAll(text).forEach { m ->
+            if (!isLeadingNoise(text, m.range.first)) return@forEach
+            val inner = sanitizeRaw(m.groupValues[1])
+            if (inner.length in 2..TITLE_MAX && inner.any { isCjk(it) } && !isGenericTag(inner)) {
+                return truncate(inner)
+            }
+        }
+        return null
+    }
+
+    /** 「活动预告」「WPS表单」「群公告」这类栏目标签 —— 不是事件名 */
+    private fun isGenericTag(s: String): Boolean {
+        val t = stripEmoji(s).trim(*TRAIL)
+        if (t in TAG_BLACKLIST) return true
+        for (suf in TAG_SUFFIX) {
+            if (t.endsWith(suf)) {
+                val pre = t.dropLast(suf.length)
+                if (pre.isEmpty() || pre in TAG_PREFIX) return true
+            }
+        }
+        return false
+    }
+
+    /** 行内字段标签（时间：/地点：…）之后是元信息，标题只取它之前的部分 */
+    private fun cutAtField(line: String): String {
+        val m = RE_FIELD_INLINE.find(line) ?: return line
+        return if (m.range.first > 0) line.substring(0, m.range.first) else line
+    }
+
+    /** 洗掉「学院定在…」「线上召开…」「在礼堂举办…」这类前置说明，留下活动名本身 */
+    private fun trimEventPreamble(c: String): String {
+        var s = RE_PREAMBLE.replace(c, "").trim(*TRAIL)
+        val m = RE_EVENT_VERB_HEAD.find(s)
+        if (m != null && m.range.first == 0) {
+            val rest = s.substring(m.range.last + 1).trim(*TRAIL)
+            if (rest.length >= 4 && rest.any { isCjk(it) }) s = rest
+        }
+        return s
+    }
+
+    /** 洗完之后只剩问候 / 到场提醒 / 字段名 —— 不能当标题 */
+    private fun isNonTitleLine(c: String): Boolean {
+        val t = c.trim(*TRAIL)
+        if (t.isEmpty()) return true
+        if (!t.any { isCjk(it) }) return true
+        if (RE_GREETING_ONLY.matches(t)) return true
+        if (RE_REMINDER_ONLY.matches(t)) return true
+        if (RE_LABEL_ONLY.matches(t)) return true
+        return false
+    }
+
+    /**
+     * idx 之前是否只有空白/标点/emoji，或者只有问候语 / 到场提醒行。
+     *
+     * 真机通知里常见第一行是「请提前15分钟到场！」，第二行才是
+     * 【2026年防诈反诈教育主题活动】—— 这种标题必须认出来。
+     */
     private fun isLeadingNoise(text: String, idx: Int): Boolean {
-        var i = 0
-        while (i < idx) {
-            val cp = text.codePointAt(i)
-            if (!isNoiseCp(cp)) return false
-            i += Character.charCount(cp)
+        val prefix = text.substring(0, idx)
+        for (line in prefix.split('\n')) {
+            var i = 0
+            var allNoise = true
+            while (i < line.length) {
+                val cp = line.codePointAt(i)
+                if (!isNoiseCp(cp)) {
+                    allNoise = false
+                    break
+                }
+                i += Character.charCount(cp)
+            }
+            if (allNoise) continue
+            // 整行只有一个栏目角标（「【提醒】」「【通知】」）也是噪声，别挡掉下一行的【活动名】
+            if (RE_TAG.replace(line, "").trim(*TRAIL).isEmpty()) continue
+            val t = stripEmoji(line).trim(*TRAIL)
+            if (t.isEmpty()) continue
+            if (RE_GREETING_ONLY.matches(t) || RE_REMINDER_ONLY.matches(t)) continue
+            if (RE_GREETING.containsMatchIn(t) && RE_GREETING.replace(t, "").trim(*TRAIL).isEmpty()) continue
+            return false
         }
         return true
     }
@@ -864,6 +1110,9 @@ object DateTimeParser {
     private val RE_LABEL_PREFIX = Regex(
         """^[^\s:：]{1,12}(?:通知|提醒|公告|安排|邀请|告知|主题|事宜|说明)\s*[:：]\s*"""
     )
+
+    /** 行首栏目标签：「活动预告|…」。只认竖线分隔 —— 冒号形式（「会议提醒：」）是标题的一部分，要留 */
+    private val RE_BANNER_PREFIX = Regex("""^[^\s:：|｜]{1,10}\s*[|｜]\s*""")
 
     /**
      * 中文之间多余的空格。
@@ -918,14 +1167,24 @@ object DateTimeParser {
     }
 
     /** 把一段文字洗成"标题样"：去日期时间残渣、去括号角标、去发言人前缀、限长 */
-    private fun sanitize(s0: String): String {
+    private fun sanitize(s0: String): String = truncate(sanitizeRaw(s0))
+
+    /** 同 [sanitize]，但不截断（先洗再挑句，最后统一截断） */
+    private fun sanitizeRaw(s0: String): String {
         var s = stripEmoji(s0)
         s = RE_HTML_TAG.replace(s, " ")
+        s = RE_URL.replace(s, " ")
         // "面试通知：xxx" 的冒号换成空格，这样下面的 RE_SPEAKER 就不会把
         // "面试通知" 当成发送人剥掉 —— 它是标题的一部分
+        s = RE_BANNER_PREFIX.replace(s) { m ->
+            // 只有「活动预告 / 群公告 / WPS表单」这类栏目标签整段丢掉；「面试通知：」是标题要留
+            val label = m.value.trimEnd('|', '｜', ' ', '\u3000').trim()
+            if (isGenericTag(label)) " " else m.value
+        }
         s = RE_LABEL_PREFIX.replace(s) { m -> m.value.replaceFirst(Regex("""\s*[:：]\s*$"""), " ") }
         s = RE_TAG.replace(s, " ")
         s = RE_WEEK_LEFTOVER.replace(s, " ")
+        s = RE_REL_DAY.replace(s, " ")
         s = RE_DIAN_LEFTOVER.replace(s, " ")
         // 残留的其它日期/时间片段（区间后半段等）
         s = RE_FULL.replace(s, " ")
@@ -942,6 +1201,8 @@ object DateTimeParser {
         s = RE_FILLER.replace(s, "")
         s = RE_SEP.replace(s, "")
         s = RE_CN_SPACE.replace(s, "")
+        // 「」是强调引号不是标题内容（「2026年度…统计」）
+        s = s.replace('「', ' ').replace('」', ' ')
         s = s.trim(*TRAIL)
         s = trimDanglingTail(s)
 
@@ -951,6 +1212,24 @@ object DateTimeParser {
             val t = RE_SPEAKER.replace(s, "")
             if (t == s) break
             s = t.trim(*TRAIL)
+        }
+
+        // 称呼/问候前缀：「各位同学，」「家人们」「各位同学大家好，」——可能叠两层，循环剥
+        var greetGuard = 0
+        while (greetGuard++ < 3) {
+            val t = RE_GREETING.replace(s, "").trim(*TRAIL)
+            if (t == s) break
+            s = t
+        }
+        // 行首孤立时段词：「下午，将召开…」
+        s = RE_LEAD_PERIOD.replace(s, "").trim(*TRAIL)
+
+        // 客套收尾：「请准时参加」「不见不散」「欢迎大家参加」
+        var tailGuard = 0
+        while (tailGuard++ < 3) {
+            val t = RE_COURTESY_TAIL.replace(s, "").trim(*TRAIL)
+            if (t == s) break
+            s = t
         }
 
         var changed = true
@@ -967,7 +1246,7 @@ object DateTimeParser {
         s = CJK_GAP.replace(s, "")
         s = WHITESPACE.replace(s, " ").trim(*TRAIL)
         s = RE_SEP.replace(s, "").trim(*TRAIL)
-        return truncate(s)
+        return s
     }
 
     /** 超长在句读处截断，别把标题切成半个词 */
@@ -980,10 +1259,11 @@ object DateTimeParser {
 
     // ---------- 工具 ----------
 
-    /** 全角转半角、去零宽字符、压缩空白；保留换行（首行用来抽标题） */
+    /** 全角转半角、解 HTML 实体、去零宽字符、压缩空白；保留换行（首行用来抽标题） */
     private fun normalize(s: String): String {
-        val sb = StringBuilder(s.length)
-        for (ch in s) {
+        val decoded = decodeEntities(s)
+        val sb = StringBuilder(decoded.length)
+        for (ch in decoded) {
             sb.append(
                 when (ch) {
                     '：' -> ':'
@@ -999,6 +1279,45 @@ object DateTimeParser {
             .joinToString("\n") { WHITESPACE.replace(it, " ").trim() }
             .replace(Regex("""\n{2,}"""), "\n")
             .trim()
+    }
+
+    /**
+     * 解 HTML 实体。
+     *
+     * 真机通知里确实出现过 `&#13;&#10;` 字面量（换行被转义成实体），
+     * 不解开的话整条消息只有"一行"，标题会把「请提前15分钟到场！」和正文拼在一起，
+     * 地点也会带出 `知产楼316&#13` 这种残渣。同时把 `<br>` 换成换行。
+     */
+    private fun decodeEntities(s: String): String {
+        if (!s.contains('&') && !s.contains('<')) return s
+        var t = RE_BR_TAG.replace(s, "\n")
+        t = RE_HTML_ENT.replace(t) { m ->
+            val dec = m.groups[1]?.value
+            val hex = m.groups[2]?.value
+            val name = m.groups[3]?.value
+            val cp: Int? = when {
+                dec != null -> dec.toIntOrNull()
+                hex != null -> hex.toIntOrNull(16)
+                else -> when (name) {
+                    "amp" -> '&'.code
+                    "lt" -> '<'.code
+                    "gt" -> '>'.code
+                    "quot" -> '"'.code
+                    "apos" -> '\''.code
+                    "nbsp", "ensp", "emsp" -> ' '.code
+                    "middot" -> '·'.code
+                    "hellip" -> '…'.code
+                    "ldquo" -> '“'.code
+                    "rdquo" -> '”'.code
+                    "lsquo" -> '‘'.code
+                    "rsquo" -> '’'.code
+                    else -> null
+                }
+            }
+            if (cp == null || cp <= 0 || cp > 0x10FFFF) m.value
+            else String(Character.toChars(cp))
+        }
+        return t.replace("\r\n", "\n").replace('\r', '\n')
     }
 
     /** 把若干区间原地替换成空格（从后往前，避免下标位移） */
@@ -1045,7 +1364,8 @@ object DateTimeParser {
      */
     private fun isCancellationNotice(text: String): Boolean {
         if (CHANGE_WORDS.any { text.contains(it) }) return false
-        return CANCEL_WORDS.any { text.contains(it) }
+        if (PhraseMatch.findCancel(text) != null) return true
+        return OTHER_CANCEL_WORDS.any { text.contains(it) }
     }
 
     private fun safeDate(y: Int, mo: Int, d: Int): LocalDate? {

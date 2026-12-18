@@ -67,10 +67,11 @@ class DateTimeParserTest {
 
     @Test
     fun `下周三晚上八点 地点冒号写法`() {
+        // 标题在「地点：」这个字段边界截断，地点值不重复进标题（2026-12-18 标题算法优化）
         assertParse(
             "下周三晚上8点 团队聚餐，地点：海底捞（万象城店）",
             "2026-10-28T20:00",
-            expectTitle = "团队聚餐，海底捞",
+            expectTitle = "团队聚餐",
             expectLocation = "海底捞（万象城店）"
         )
     }

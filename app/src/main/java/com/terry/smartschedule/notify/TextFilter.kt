@@ -1,6 +1,7 @@
 package com.terry.smartschedule.notify
 
 import com.terry.smartschedule.parse.DateTimeParser
+import com.terry.smartschedule.parse.TextNorm
 
 /**
  * 通知文本的前置判别：**这条到底是不是在说一件要发生的事**。
@@ -130,6 +131,48 @@ object TextFilter {
         return !RE_REAL_SCHEDULE.containsMatchIn(text)
     }
 
+    // ---------- 粗筛：像不像在说一条日程 ----------
+
+    /**
+     * 真正的时间表达。
+     *
+     * 不能因为「出现了任意数字」就当日程线索：微信群通知的每一段都带
+     * 「[3条]」「26网安王语宣:」，于是一句「感觉25能买好几斤土豆子」也会被送去解析，
+     * 最后日志里写成「看懂了是条日程，但没找到可用的日期时间」—— 用户看到的就是
+     * "闲聊被当成日程"。这里只认日期/时间表达本身。
+     */
+    /** 数字后面跟这些单位时，前面的 `3-5` / `2.5` 是数量或时长，不是日期 */
+    private const val UNIT_AFTER =
+        """(?:小时|分钟|分|秒|公里|千克|公斤|斤|里|米|克|元|块|万|千|百|亿|倍|次|个|人|天|周|星期|年|楼|层|栋|室|折|度|岁|件|张|份|瓶|盒|包|袋|箱|台|辆|本|页|%|％|℃)"""
+
+    private val RE_SCHEDULE_SIGNAL = Regex(
+        """\d{1,2}\s*[点时]|\d{1,2}\s*[:：]\s*\d{2}""" +
+            """|\d{1,2}\s*[月日号](?!位|座|排|线|门|楼|院|栋|厅|床|柜|桌|窗|口|房|车|级|班|层|区|园|馆|室)""" +
+            """|\d{1,2}\s*[-/.]\s*\d{1,2}(?![A-Za-z\d]|\s*$UNIT_AFTER)|\d+\s*天后""" +
+            """|今天|明天|后天|大后天|今晚|明早|明晚|今早|明上午|明下午|本周|这周|下周|周末""" +
+            """|周[一二三四五六日天]|星期[一二三四五六日天]|礼拜[一二三四五六日天]""" +
+            """|""" + CN_TIME_SIGNAL
+    )
+
+    /** 没有数字也没有时间符号时，靠这些词判断"这句话可能在说一件事" */
+    private val SCHEDULE_WORDS = listOf(
+        "开会", "会议", "集合", "上课", "培训", "讲座", "活动", "面试",
+        "考试", "交作业", "提交", "截止", "报名", "签到", "体检", "聚餐",
+        "答辩", "值班", "例会", "班会", "领取", "典礼", "比赛"
+    )
+
+    /**
+     * 粗筛：这段文本像不像在说一条日程（未必解析得出时间）。
+     *
+     * 先剥掉发送人前缀（「26网安王语宣: 」），否则前缀里的数字和昵称会误触信号。
+     */
+    fun looksLikeSchedule(text: String): Boolean {
+        val t = TextNorm.stripSender(text.trim())
+        if (t.isEmpty()) return false
+        if (RE_SCHEDULE_SIGNAL.containsMatchIn(t)) return true
+        return SCHEDULE_WORDS.any { t.contains(it) }
+    }
+
     // ---------- 闲聊判别 ----------
 
     /** 模糊日期词。只有它、别的线索都没有时，多半是在聊天 */
@@ -151,12 +194,24 @@ object TextFilter {
      * 这个坑很隐蔽，是单测里"昵称不该被当日期"那条抓出来的。
      */
     private val RE_ABS_DATE = Regex(
-        """\d{1,2}\s*月\s*\d{1,2}[日号]?|\d{1,2}\s*[-/.]\s*\d{1,2}(?![A-Za-z\d])"""
+        """\d{1,2}\s*月\s*\d{1,2}[日号]?|\d{1,2}\s*[-/.]\s*\d{1,2}(?![A-Za-z\d]|\s*$UNIT_AFTER)"""
     )
 
-    /** 动作词：有它说明在说"要去做什么"，不是纯闲聊 */
+    /** 动作词：有它说明在说"要去做什么"，不是纯闲聊。
+     *  不收裸「见」——「明天见」是最常见的告别闲聊，不是日程；保留「见面」。 */
     private val ACTION_WORDS = listOf(
-        "去", "来", "回", "见", "交", "参加", "办", "搬", "取", "找", "约", "送", "拿"
+        "去", "来", "回", "见面", "交", "参加", "办", "搬", "取", "找", "约", "送", "拿"
+    )
+
+    /**
+     * 明显是闲聊的收尾 / 回应。有这些时即使带个动作字也按闲聊处理：
+     * 「明天来不了了」「明天再去吧」「明天见」。
+     */
+    private val CHAT_HINTS = listOf(
+        "来不了", "去不了", "不来了", "不去了", "见不了", "走不开", "没空",
+        "再说", "回头", "不知道", "吃什么", "去哪", "干嘛", "怎么样", "好不好",
+        "是不是", "行不行", "算了", "好累", "累了", "天气不错", "没事", "随便", "哈哈",
+        "回去了", "回来了", "我到了"
     )
 
     /**
@@ -175,8 +230,11 @@ object TextFilter {
         if (!RE_VAGUE_DATE.containsMatchIn(t)) return false
         if (RE_EXPLICIT_TIME.containsMatchIn(t)) return false
         if (RE_ABS_DATE.containsMatchIn(t)) return false
-        if (ACTION_WORDS.any { t.contains(it) }) return false
+        // 事件词优先于闲聊词：群里常见的「明天开会，具体时间回头再说」「明天开会，不知道几点结束」
+        // 带「回头 / 不知道」但也明确说了要开会，不能因为一个闲聊词就把整条真日程丢掉。
         if (DateTimeParser.EVENT_WORDS.any { t.contains(it) }) return false
+        if (CHAT_HINTS.any { t.contains(it) }) return true
+        if (ACTION_WORDS.any { t.contains(it) }) return false
         return true
     }
 }

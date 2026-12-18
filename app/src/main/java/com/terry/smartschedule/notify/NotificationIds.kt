@@ -34,6 +34,17 @@ object NotificationIds {
     const val REVISE_ASK_REQUEST = 910_001
 
     /**
+     * 「有一条日程可能被取消，需要你确认」通知的 id。
+     *
+     * 同样固定一个号，理由同 [REVISE_ASK_ID]：取消确认是一句"你回头看一眼"，
+     * 一条一个 id 会被群聊刷屏撑爆通知栏，触发系统限流。
+     */
+    const val CANCEL_ASK_ID = 900_003
+
+    /** 取消确认通知的 PendingIntent requestCode */
+    const val CANCEL_ASK_REQUEST = 910_002
+
+    /**
      * 待确认通知的偏移量，避开提醒通知的号段。
      * 单独暴露出来是为了让测试能固定这个契约。
      */

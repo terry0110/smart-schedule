@@ -481,6 +481,61 @@ object Notifications {
     }
 
     /**
+     * 「通知里说这条日程取消了，点开确认」。
+     *
+     * 通知监听识别到取消后**不再直接标 `revoked`**：群里那句"取消了"可能指别的事、
+     * 可能是玩笑，也可能说的根本不是这条日程。所有取消都先弹这条通知，
+     * 用户点开、在确认框里点「标为已取消」之后才真正改库。
+     *
+     * @return 是否真的发出去（没有通知权限时返回 false，调用方据此记日志）
+     */
+    fun postCancelAsk(
+        c: Context,
+        eventId: Long,
+        title: String,
+        timeText: String,
+        text: String
+    ): Boolean {
+        if (!hasPermission(c)) return false
+        val head = if (timeText.isBlank()) "「$title」" else "「$title」 · $timeText"
+        val body = "$head 通知里说取消了，点开确认是否标为已取消"
+        val intent = Intent(c, com.terry.smartschedule.ui.MainActivity::class.java).apply {
+            action = NotifyAction.ACTION_CANCEL_CONFIRM
+            // CLEAR_TOP + SINGLE_TOP：应用已经开着时回到主界面并走 onNewIntent
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(NotifyAction.EXTRA_CANCEL_EVENT_ID, eventId)
+            putExtra(NotifyAction.EXTRA_CANCEL_TEXT, text.take(200))
+        }
+        val pi = PendingIntent.getActivity(
+            c,
+            NotificationIds.CANCEL_ASK_REQUEST,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val n = NotificationCompat.Builder(c, CH_INFO)
+            .setSmallIcon(R.drawable.ic_notify)
+            .setContentTitle("有一条日程可能被取消")
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setAutoCancel(true)
+            // 固定 id + 只响一次：群通知重渲染时不反复出声
+            .setOnlyAlertOnce(true)
+            .setContentIntent(pi)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(lockScreenSafe(c, "有一条日程可能被取消，点开确认"))
+            .build()
+        return notifySafely(c, NotificationIds.CANCEL_ASK_ID, n)
+    }
+
+    /** 用户点开处理了，或者已经手动改过，撤掉这条取消询问 */
+    fun clearCancelAsk(c: Context) {
+        runCatching { NotificationManagerCompat.from(c).cancel(NotificationIds.CANCEL_ASK_ID) }
+    }
+
+    /**
      * 通知按钮的 PendingIntent。
      *
      * `requestCode` 必须按「日程 id + 动作」唯一。全用同一个 requestCode 的话，
@@ -504,11 +559,13 @@ object Notifications {
      * 权限检查通过后仍可能被系统拒绝（用户在设置里刚撤回），
      * 所以真正发通知这一步再兜一层 SecurityException。
      */
-    private fun notifySafely(c: Context, id: Int, n: android.app.Notification) {
-        try {
+    private fun notifySafely(c: Context, id: Int, n: android.app.Notification): Boolean {
+        return try {
             NotificationManagerCompat.from(c).notify(id, n)
+            true
         } catch (e: SecurityException) {
             // 没有通知权限，静默失败即可，不影响日程本身入库
+            false
         }
     }
 

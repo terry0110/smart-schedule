@@ -232,72 +232,70 @@ class NotificationCaptureService : NotificationListenerService() {
         // - 「会不开了」这种连时间词都没有的，会被 looksLikeSchedule 先拦掉。
         // 两种情况用户看到的都是"日程照旧留着"，比不做还糟。
         //
-        // 这里曾经还剩一份粗筛副本排在最前面，把「会不开了」这类没有时间词的
-        // 取消/换地点通知直接挡掉了 —— 和上面这段注释正好相反。已删除。
-        val revise = Revise.detect(freshJoined)
-        val isRevision = revise is Revise.Verdict.Move ||
-            revise is Revise.Verdict.Cancel ||
-            // 只换地点的话通常没有时间词，必须在这里就认成"变更加期"，
-            // 否则会被下面的闲聊判断当成「换到B栋301了」这种聊天丢掉
-            revise is Revise.Verdict.Relocate
+        // **逐段问，不把整条通知拼起来问**：群通知一次常带多条消息，拼在一起时
+        // 其中一句「XX取消了」会被当成整条通知的意思，把同一通知里另一条正常的新日程
+        // 一起吞掉（真机实测：19号取消了 → 同通知里的 WPS 表单通知读不到）。
+        //
+        // 但「没有旧时间锚点、又抽不出新时间」的 Unclear 不算改期：典型是普通通知里的
+        // 「请提前入场」「改为线上举行」。它们必须交回下面的正常解析，否则整条通知会被
+        // 改期分支吞掉、一条日程都建不出来。有锚点的 Unclear 仍然交给用户确认。
+        val verdicts = freshSegments.map { seg ->
+            val v = Revise.detect(seg)
+            val effective = if (v is Revise.Verdict.Unclear && !Revise.worthAsking(v)) {
+                Revise.Verdict.None
+            } else {
+                v
+            }
+            seg to effective
+        }
+        for ((seg, v) in verdicts) {
+            when (v) {
+                is Revise.Verdict.Move -> scope.launch { applyMove(app, seg, v) }
+                is Revise.Verdict.Cancel -> scope.launch { applyCancel(app, seg, v) }
+                is Revise.Verdict.Relocate -> scope.launch { applyRelocate(app, seg, v) }
+                is Revise.Verdict.Unclear -> {
+                    // 看着像改期但信息不全：不动数据。
+                    // 但如果原文提到了「原定…」，值得发一条询问让用户自己选 ——
+                    // 这比默默丢掉好，也比猜一条去改安全。
+                    scope.launch {
+                        val asked = askReviseUser(seg, v)
+                        CaptureLog.record(
+                            app, seg,
+                            if (asked) CaptureRecord.OUT_PENDING else CaptureRecord.OUT_SKIPPED,
+                            if (asked) "像改期但${v.why}，已提示用户确认"
+                            else "像改期但${v.why}，没动"
+                        )
+                    }
+                }
+                Revise.Verdict.None -> Unit
+            }
+        }
+        // 剩下的段才按"新日程"解析；整条通知全是改期/取消就到此为止
+        val scheduleSegs = verdicts.filter { it.second is Revise.Verdict.None }.map { it.first }
+        if (scheduleSegs.isEmpty()) return
+        val scheduleJoined = scheduleSegs.joinToString(" ").trim()
 
         // 不像日程的闲聊直接放过，日志留给真正"该识别却没识别"的
-        if (!isRevision && !looksLikeSchedule(freshJoined)) {
-            verboseLog(app, "不含任何时间线索：$freshJoined")
+        if (!TextFilter.looksLikeSchedule(scheduleJoined)) {
+            verboseLog(app, "不含任何时间线索：$scheduleJoined")
             return
         }
 
         // 只有"今天/明天"这种模糊日期，又没有任何事件或动作 —— 是在聊天，不是在约事。
         // 典型：「阿伟：今天天气不错」会被建成一条"今天 全天：天气不错"的日程。
-        if (!isRevision && TextFilter.isSmallTalk(freshJoined)) {
-            verboseLog(app, "像闲聊，没有具体安排：$freshJoined")
+        if (TextFilter.isSmallTalk(scheduleJoined)) {
+            verboseLog(app, "像闲聊，没有具体安排：$scheduleJoined")
             return
-        }
-
-        // ---- 改期 / 取消：先看这句是不是在动一条已经存在的日程 ----
-        //
-        // 必须发生在 SegmentParser 之前。通用解析器的前提是「一段话 = 一条新日程」，
-        // 拿它去解「原定明天四点的会提前至3点」会建出第二条 15:00 的日程，
-        // 而原来那条 16:00 还在 —— 列表里两条互相矛盾，用户还得自己判断哪条算数。
-        when (val v = revise) {
-            is Revise.Verdict.Move -> {
-                scope.launch { applyMove(app, joined, v) }
-                return
-            }
-            is Revise.Verdict.Cancel -> {
-                scope.launch { applyCancel(app, joined, v) }
-                return
-            }
-            is Revise.Verdict.Relocate -> {
-                scope.launch { applyRelocate(app, joined, v) }
-                return
-            }
-            is Revise.Verdict.Unclear -> {
-                // 看着像改期但信息不全：不动数据。
-                // 但如果原文提到了「原定…」，值得发一条询问让用户自己选 ——
-                // 这比默默丢掉好，也比猜一条去改安全。
-                scope.launch {
-                    val asked = askReviseUser(joined, v)
-                    CaptureLog.record(
-                        app, joined,
-                        if (asked) CaptureRecord.OUT_PENDING else CaptureRecord.OUT_SKIPPED,
-                        if (asked) "像改期但${v.why}，已提示用户确认"
-                        else "像改期但${v.why}，没动"
-                    )
-                }
-                return
-            }
-            Revise.Verdict.None -> Unit
         }
 
         // 先整体、再逐段。策略本身在 SegmentParser 里，那边有单元测试；
         // 理由是群聊里往往只有一条消息是真日程，拼成一段会互相干扰。
-        val quick = SegmentParser.pick(freshSegments) { ParseService.quickParse(it) }
+        val quick = SegmentParser.pick(scheduleSegs) { ParseService.quickParse(it) }
 
         if (quick == null) {
             CaptureLog.record(
-                app, freshJoined, CaptureRecord.OUT_SKIPPED,
-                "看懂了是条日程，但没找到可用的日期时间"
+                app, scheduleJoined, CaptureRecord.OUT_SKIPPED,
+                "没找到可用的日期时间，未建日程"
             )
             return
         }
@@ -306,7 +304,7 @@ class NotificationCaptureService : NotificationListenerService() {
         if (localEnough) {
             val result = quick
             scope.launch {
-                persist(app, freshJoined, result, Event.SRC_NOTIFY, sigs = sigs, force = force)
+                persist(app, scheduleJoined, result, Event.SRC_NOTIFY, sigs = sigs, force = force)
             }
             return
         }
@@ -315,7 +313,7 @@ class NotificationCaptureService : NotificationListenerService() {
         // 这里没有"再问云端一次"的分支 —— 应用没有 INTERNET 权限，原文不离开这台设备。
         val result = quick
         scope.launch {
-            persist(app, freshJoined, result, Event.SRC_NOTIFY, sigs = sigs, force = force)
+            persist(app, scheduleJoined, result, Event.SRC_NOTIFY, sigs = sigs, force = force)
         }
     }
 
@@ -424,16 +422,26 @@ class NotificationCaptureService : NotificationListenerService() {
     }
 
     /**
-     * 标记「这条取消了」。
+     * 通知里说「这条取消了」。
      *
-     * **不删**。群里的"取消了"可能是另一件事、可能是玩笑、也可能说的根本不是你这条。
-     * 删错了用户找不回来，标错了点一下就没 —— 两边代价不对称。
+     * **识别保留，但不再直接改库**：一律弹通知让用户确认，用户点开、在确认框里
+     * 点「标为已取消」之后才写 `revoked=1`。群里的"取消了"可能指另一件事、可能是玩笑、
+     * 也可能说的根本不是你这条 —— 自动改错，用户未必会发现；先问一句最稳。
+     *
+     * 有旧时间锚点时按 ±30 分钟（或只给日期时按整天）找；没有锚点时窗口是整个未来两天，
+     * **不能再用单字重合去认领** —— 「我取消了」会因一个「取」字命中「取快递」。
+     * 改为正文二元组匹配（门槛 1），匹配不上就不动数据、也不弹通知。
+     * 只给日期（整天窗口）时同样走二元组：同一天里有「取快递」时，单字「取」会把
+     * 「19号的期末考取消了」搅成两个候选，二元组只认「期末 / 末考 / 考试」。
      */
     private suspend fun applyCancel(app: String, text: String, v: Revise.Verdict.Cancel) {
-        // 取消没有"让用户确认"的兜底路径，所以这里保留原口径：
-        // 有旧时间就按 ±30 分钟找，没有就交给 Revise.pick（只有一条就用）。
-        // 判错也只是打上"已取消"标记，用户点进编辑保存即可恢复，代价比漏取消低。
-        val target = Repo.findReviseTarget(v.oldStartAt, text)
+        val byContent = v.oldStartAt == null || v.oldDateOnly
+        val target = Repo.findReviseTarget(
+            v.oldStartAt, text,
+            byContent = byContent,
+            dayOnly = v.oldDateOnly,
+            minOverlap = 1
+        )
         if (target == null) {
             CaptureLog.record(
                 app, text, CaptureRecord.OUT_SKIPPED,
@@ -442,14 +450,18 @@ class NotificationCaptureService : NotificationListenerService() {
             return
         }
 
-        Repo.revoke(
+        val posted = Notifications.postCancelAsk(
+            this,
             target.id,
-            if (Prefs.saveEventNote) "据通知：${text.take(80)}" else "据通知取消"
+            target.title,
+            TimeFmt.summary(target.startAt, target.hasTime, target.location),
+            text
         )
-        broadcastChanged()
         CaptureLog.record(
-            app, text, CaptureRecord.OUT_PENDING,
-            "「${target.title}」已标为取消并停掉提醒，去列表里确认要不要删"
+            app, text,
+            if (posted) CaptureRecord.OUT_PENDING else CaptureRecord.OUT_SKIPPED,
+            if (posted) "「${target.title}」像是被取消了，已弹通知等你确认（暂未改动）"
+            else "「${target.title}」像是被取消了，但没发出确认通知（检查通知权限），暂未改动"
         )
     }
 
@@ -635,10 +647,13 @@ class NotificationCaptureService : NotificationListenerService() {
             remindMinutes = Prefs.defaultRemind,
             pending = unsure,
             pendingReason = if (unsure) reason else null,
-            // 分类用标题 + 地点 + 正文前 40 字：标题太短时（如"开会"）靠正文补信号。
-            // 只取前 40 字是因为分类看的是"这件事是什么"，长通告后半段多是流程说明
+            // 分类用标题 + 地点 + 全文：标题太短时（如"开会"）靠正文补信号。
+            // 以前只取正文前 40 字，关键词落在后半段就整条归「其他」
+            // （社团颁奖通知的「表彰 / 微电影」都在 40 字外）。正文长通告后半段
+            // 多是流程说明，但词表只收领域词、不收「活动 / 会议」这类泛词，
+            // 用全文不会把「请提前十分钟入场」之类带偏。
             category = CategoryRules.classify(
-                "${r.title} ${r.location.orEmpty()} ${text.take(40)}"
+                "${r.title} ${r.location.orEmpty()} $text"
             ).key,
             // 原文写了"3点-5点"就存结束时间；冲突检测按整段比
             endAt = r.endAt
@@ -785,18 +800,6 @@ class NotificationCaptureService : NotificationListenerService() {
     }
 
     /**
-     * 前置粗筛。这里**故意放宽**——之前要求必须含"点时日月周分号"，
-     * 结果"明天开会""后天答辩"这类纯中文相对时间全被挡住，
-     * 这是"有时候识别不出通知"的主要原因之一。
-     */
-    private fun looksLikeSchedule(text: String): Boolean {
-        if (text.any { it.isDigit() }) return true
-        if (text.any { it in TIME_SIGNAL }) return true
-        if (CN_DIGITS.any { text.contains(it) }) return true
-        return SCHEDULE_WORDS.any { text.contains(it) }
-    }
-
-    /**
      * 诊断模式下记录"为什么没处理这条"。
      * 默认不记 —— 否则每条闲聊都会占一格日志，真正该看的记录会被挤掉。
      * 始终不写正文以外的信息（正文由 CaptureLog 按 logRawText 决定要不要留）。
@@ -841,17 +844,6 @@ class NotificationCaptureService : NotificationListenerService() {
         /** "3 条新消息""5 个会话"这类纯计数摘要，不含任何内容 */
         private val RE_SUMMARY_ONLY = Regex(
             """^\s*\d+\s*[条个]\s*(新)?\s*(消息|会话|通知|人)\s*$"""
-        )
-
-        private const val CN_DIGITS = "一二三四五六七八九十两半"
-        private const val TIME_SIGNAL = "点时日月周分号"
-
-        /** 没有数字也没有时间符号时，靠这些词判断"这句话可能在说一件事" */
-        private val SCHEDULE_WORDS = listOf(
-            "明天", "后天", "今日", "今晚", "下周", "周末", "星期", "礼拜",
-            "开会", "会议", "集合", "上课", "培训", "讲座", "活动", "面试",
-            "考试", "交作业", "提交", "截止", "报名", "签到", "体检", "聚餐",
-            "答辩", "值班", "例会", "班会", "领取", "典礼", "比赛"
         )
 
         /**

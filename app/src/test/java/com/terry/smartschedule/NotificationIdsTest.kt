@@ -63,6 +63,23 @@ class NotificationIdsTest {
     }
 
     @Test
+    fun `取消确认通知 id 不和回执、改期确认撞`() {
+        // 三个固定号各管一条询问，撞了就会互相覆盖
+        val ids = setOf(
+            NotificationIds.CAPTURE_SUMMARY_ID,
+            NotificationIds.REVISE_ASK_ID,
+            NotificationIds.CANCEL_ASK_ID
+        )
+        assertEquals("回执 / 改期确认 / 取消确认 必须各用各的 id", 3, ids.size)
+        assertTrue(NotificationIds.CANCEL_ASK_ID > 0)
+        assertNotEquals(
+            "改期和取消的 requestCode 不能撞",
+            NotificationIds.REVISE_ASK_REQUEST,
+            NotificationIds.CANCEL_ASK_REQUEST
+        )
+    }
+
+    @Test
     fun `id 再大也不会变成负数`() {
         // 负数会被系统当成"没有 requestCode"，行为不可预期
         val bigs = listOf(1L, 100_000L, 2_147_483_647L, Long.MAX_VALUE)
