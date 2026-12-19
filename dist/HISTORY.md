@@ -132,3 +132,4 @@
 | 1.62 | 62 | release | 2026-11-20 22:23 | smart-schedule-v1.62-release.apk | 4.8M |
 | 2.0 | 64 | release | 2026-11-20 22:58 | smart-schedule-v2.0-release.apk | 4.8M |
 | 2.1 | 65 | release | 2026-12-18 23:00（覆盖，含真机反馈修复/取消确认/分类/标题） | smart-schedule-v2.1-release.apk | 4.9M |
+| 2.2 | 66 | release | 2026-12-19 13:21 | smart-schedule-v2.2-release.apk | 4.9M |

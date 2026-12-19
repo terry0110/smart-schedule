@@ -4,8 +4,8 @@
 > 不需要再问原作者任何问题。
 >
 > 项目路径：`D:\WorkBuddy\outputs\smart-schedule-android`
-> 当前版本：**v2.1（versionCode 65）** · 包名 `com.terry.smartschedule` · 411 个单测 · DB v10
-> 最后更新：2026-11-21
+> 当前版本：**v2.2（versionCode 66）** · 包名 `com.terry.smartschedule` · 411 个单测 · DB v10
+> 最后更新：2026-12-19
 
 ---
 
@@ -156,8 +156,8 @@ release 的核心收益（`debuggable=false` + 私有签名）不依赖混淆，
 只改 `app/build.gradle.kts` 里两行：
 
 ```kotlin
-versionCode = 65        // 每次出包 +1，不能回退（系统拒绝降级安装）
-versionName = "2.1"
+versionCode = 66        // 每次出包 +1，不能回退（系统拒绝降级安装）
+versionName = "2.2"
 ```
 
 `pack.sh` 会自己从这两行读出版本号来命名文件、追加 `dist/HISTORY.md`。
@@ -1016,7 +1016,7 @@ updateEventStyleDesc(vb)    // 刷新下面那行说明（和设置页共用 rem
 ```bash
 export MSYS_NO_PATHCONV=1
 /d/leidian/LDPlayer9/adb.exe devices
-/d/leidian/LDPlayer9/adb.exe install -r dist/smart-schedule-v2.1-release.apk
+/d/leidian/LDPlayer9/adb.exe install -r dist/smart-schedule-v2.2-release.apk
 ```
 
 ### 11.2 装机后必须做的授权（每次重装都要重做）

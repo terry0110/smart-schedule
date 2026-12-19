@@ -507,15 +507,16 @@ class SettingsActivity : AppCompatActivity() {
      * 系统可以不理，很多国产 ROM 也确实不理。能强制重绑的只有关开授权。
      */
     private fun showRebindFailedDialog() {
+        // 提示语里强调的一步用富文本加粗：AlertDialog 的 message 是 Spanned，
+        // 写 markdown 的 ** 只会原样显示出来（真机上就是这么看到「**关掉**」的）
+        val step = "把「智汇日程」的开关<b>关掉，等一秒，再打开</b>。"
+        val msg = "「重新连接」只能向系统发一个请求，系统可以不理；" +
+            "应用也没有权限自己启动通知监听服务。\n\n" +
+            "可靠的步骤：打开系统的「通知使用权」页面，$step\n\n" +
+            "要现在跳过去吗？"
         MaterialAlertDialogBuilder(this)
             .setTitle("需要到系统设置里重连")
-            .setMessage(
-                "「重新连接」只能向系统发一个请求，系统可以不理；" +
-                    "应用也没有权限自己启动通知监听服务。\n\n" +
-                    "可靠的步骤：打开系统的「通知使用权」页面，" +
-                    "把「智汇日程」的开关**关掉，等一秒，再打开**。\n\n" +
-                    "要现在跳过去吗？"
-            )
+            .setMessage(android.text.Html.fromHtml(msg, android.text.Html.FROM_HTML_MODE_LEGACY))
             .setNegativeButton("稍后", null)
             .setPositiveButton("去系统设置") { _, _ -> openListenerSettings() }
             .show()
